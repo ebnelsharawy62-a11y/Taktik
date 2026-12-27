@@ -1,8 +1,8 @@
 // Game data model for تكتيك.
-// Leagues/clubs/squads come from the build-time snapshot in ../data/leagues.json
+// Leagues/clubs/squads come from the build-time snapshot in ./leagues.json
 // (2026-27 season). The structure is deliberately generic: adding another Arab
 // league or a continental competition later is a data entry, not a rewrite.
-import leaguesJson from "../data/leagues.json";
+import leaguesJson from "./leagues.json";
 
 export type PosGroup = "GK" | "DF" | "MF" | "FW";
 

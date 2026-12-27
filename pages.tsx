@@ -3,7 +3,7 @@
 //   /privacy   /contact   /about
 // بريد التواصل بييجي من متغير VITE_CONTACT_EMAIL في Vercel.
 import type { ReactNode } from "react";
-import logoUrl from "./assets/logo.webp";
+import logoUrl from "./logo.webp";
 
 const CONTACT_EMAIL = (
   import.meta.env.VITE_CONTACT_EMAIL as string | undefined

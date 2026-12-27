@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ApiResponse } from "./api";
 import { SiteFooter } from "./pages";
-import logoUrl from "./assets/logo.webp";
+import logoUrl from "./logo.webp";
 import {
   ALL_CLUBS, ATTR_AR, COMPETITIONS, DEFAULT_SET_PIECE_ROLES, DEFAULT_TACTICS,
   EXACT_POS_AR, EXACT_POS_ORDER, FORMATIONS, LEAGUES, SEASON, SET_PIECE_INFO,
@@ -12,19 +12,19 @@ import {
   setPieceScore,
   type Club, type Formation, type Player, type SetPieceKind,
   type SetPieceRoles, type Tactics,
-} from "./game/data";
+} from "./data";
 import {
   PAUSED_PHASES, applySub, captainOf, createMatch, setUserFormation, setUserRoles, setUserTactics,
   startNextPeriod, stepMinute, stepShootoutKick, subsLimit, teamOverall,
   type MatchEvent, type MatchState, type Side
-} from "./game/engine";
-import { LivePitch } from "./game/LivePitch";
+} from "./engine";
+import { LivePitch } from "./LivePitch";
 import {
   applyRound, createSeason, leagueTable, myFixture, myPosition,
   resultFromMatch, roundFixtures, sanitizeLineup, seasonFinished,
   simulatedTable, topScorers, unavailableNames, zoneTable,
   type SeasonState,
-} from "./game/season";
+} from "./season";
 import {
   BOARD_PERSONALITY_AR, CONSUMABLES, CONTINENTS, COSMETICS, COUNTRIES, CUP_STAGES,
   DAILY_ALL_DONE_BONUS, DAILY_ALL_DONE_ID, TRAINING_BOOST_CAP,
@@ -57,20 +57,20 @@ import {
   type IncomingOffer, type ManagerOffer, type PlayerTerms,
   type SeasonAwardsSnapshot, type SquadRole,
   type NotificationKind, type StaffId, type TrainingStyleId
-} from "./game/career";
+} from "./career";
 import {
   aiManagerName, awardLineText, computeSeasonAwards,
   managerAwardLineText,
-} from "./game/awards";
+} from "./awards";
 import {
   applyContinentalResult, clubWorldCupField, createClubWorldCupRun,
   createContinentalRun, createPlayoffRun, nextFixture, nextMatchKind,
   runStatusLabel, runTable, simulatedChampion,
-} from "./game/continental";
+} from "./continental";
 import {
   isSoundMuted, onSoundMutedChange, playGoalAgainst, playGoalFor,
   playTrophy, playWhistle, setSoundMuted, unlockAudio,
-} from "./game/sound";
+} from "./sound";
 
 /** Real milliseconds per simulated minute, by speed setting. */
 const MINUTE_MS: Record<number, number> = { 1: 1250, 2: 625, 4: 300 };
