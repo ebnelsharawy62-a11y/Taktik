@@ -27,7 +27,7 @@ import {
   type SeasonState,
 } from "./season";
 import {
-  BOARD_PERSONALITY_AR, CONSUMABLES, CONTINENTS, COSMETICS, COUNTRIES, CUP_STAGES,
+  BOARD_PERSONALITY_AR, CONSUMABLES, CONTINENTS, COSMETICS, COUNTRIES, CUP_STAGES, STORE_BOOSTS,
   DAILY_ALL_DONE_BONUS, DAILY_ALL_DONE_ID, TRAINING_BOOST_CAP,
   TRAINING_DAYS_PER_MATCH, TRAINING_STYLES, dailyTaskState, localDateKey,
   recordDailyProgress, recordDailyWinStreak, trainingStyle,
@@ -58,7 +58,7 @@ import {
   type BracketTie, type CareerState, type CupRun, type FacilityId,
   type IncomingOffer, type ManagerOffer, type PlayerTerms,
   type SeasonAwardsSnapshot, type SquadRole,
-  type NotificationKind, type StaffId, type TrainingStyleId
+  type NotificationKind, type StaffId, type StoreBoostId, type TrainingStyleId
 } from "./career";
 import {
   aiManagerName, awardLineText, computeSeasonAwards,
@@ -77,7 +77,7 @@ import {
 /** Real milliseconds per simulated minute, by speed setting. */
 const MINUTE_MS: Record<number, number> = { 1: 1250, 2: 625, 4: 300 };
 
-type Screen = "home" | "friendly" | "setup" | "tactics" | "match" | "history" | "season" | "profile" | "countries" | "club" | "contract" | "notifications" | "press" | "tutorial";
+type Screen = "home" | "friendly" | "setup" | "tactics" | "match" | "history" | "season" | "profile" | "store" | "countries" | "club" | "contract" | "notifications" | "press" | "tutorial";
 
 /** This manager's registration state, as the server resolved it. */
 type AccountInfo = ApiResponse<typeof api, "getState">["account"];
@@ -605,6 +605,7 @@ export function App() {
           }
           restoredCareer.formDip = parsed.formDip ?? {};
           restoredCareer.fitness = parsed.fitness ?? {};
+          restoredCareer.storeBoosts = parsed.storeBoosts ?? {};
           restoredCareer.playerUpgrades = parsed.playerUpgrades ?? {};
           restoredCareer.trainingDaysLeft = Math.max(0, Math.min(
             TRAINING_DAYS_PER_MATCH, parsed.trainingDaysLeft ?? TRAINING_DAYS_PER_MATCH));
@@ -2301,6 +2302,19 @@ export function App() {
               "board", round);
           }
           if (board.mood <= -85 && board.personality !== "patient"
+            && (round ?? 0) >= 15 && posNow >= relegationFrom - 2
+            && d.contract && d.storeBoosts?.sackShield) {
+            // درع الثقة: one saved sacking, board mood resets to -40.
+            d.storeBoosts = { ...(d.storeBoosts ?? {}), sackShield: false };
+            board.mood = -40;
+            notes.push(`🛡️ درع الثقة حماك من الإقالة!`);
+            pushLog(d, `إدارة ${club.nameAr} كانت هتقيلك، لكن درع الثقة حماك مرة واحدة ومزاج الإدارة اتحسن شوية.`);
+            addNotification(d, "board", "🛡️ درع الثقة حماك من الإقالة",
+              `رئيس ${club.nameAr} كان خلاص هيقيلك، لكن درع الثقة اداك فرصة أخيرة. حسّن النتائج بسرعة، الدرع خلص.`, round);
+            addPress(d, `${club.nameAr} يتراجع عن إقالة ${d.managerName} في اللحظة الأخيرة`,
+              `تراجعت إدارة ${club.nameAr} عن قرار إقالة مدربها ${d.managerName} ومنحته فرصة أخيرة لتحسين النتائج.`,
+              "manager", round);
+          } else if (board.mood <= -85 && board.personality !== "patient"
             && (round ?? 0) >= 15 && posNow >= relegationFrom - 2
             && d.contract) {
             d.coachingHistory.push({
@@ -4324,7 +4338,18 @@ export function App() {
         }
       }
       d.contract.seasonsLeft -= 1;
-      if (disastrous) {
+      const shieldSavedSeason = disastrous && Boolean(d.storeBoosts?.sackShield);
+      if (shieldSavedSeason) {
+        d.storeBoosts = { ...(d.storeBoosts ?? {}), sackShield: false };
+        d.popularity = Math.max(0, d.popularity - 6);
+        notes.push(`🛡️ درع الثقة حماك من فسخ العقد بعد الموسم المخيب!`);
+        pushLog(d, `إدارة ${club.nameAr} كانت هتفسخ عقدك بعد موسم مخيب، لكن درع الثقة حماك مرة واحدة.`);
+        addNotification(d, "board", "🛡️ درع الثقة حماك من فسخ العقد",
+          `بعد موسم مخيب (المركز ${position}) كانت الإدارة هتنهي التعاقد، لكن درع الثقة اداك فرصة أخيرة. الدرع خلص.`, null);
+        addPress(d, `${club.nameAr} يمنح ${d.managerName} فرصة أخيرة`,
+          `قررت إدارة ${club.nameAr} الإبقاء على مدربها ${d.managerName} رغم الموسم المخيب، على أن تتحسن النتائج سريعاً.`, "manager", null);
+      }
+      if (disastrous && !shieldSavedSeason) {
         d.popularity = Math.max(0, d.popularity - 12);
         notes.push(`إدارة ${club.nameAr} فسخت عقدك! شعبيتك نزلت`);
         pushLog(d, `إدارة ${club.nameAr} فسخت عقدك بعد موسم مخيب. شعبيتك تراجعت.`);
@@ -4664,6 +4689,141 @@ export function App() {
     showNotice(`${item.icon} بقيت صاحب ${item.name}!`);
   }
 
+
+  /** New coin-store boosts: small, capped effects with cooldowns so
+   *  coins help without buying wins. State lives in career.storeBoosts
+   *  (optional field, old saves migrate by defaulting to {}). */
+  function buyStoreBoost(id: StoreBoostId, playerName?: string) {
+    const item = STORE_BOOSTS.find((x) => x.id === id);
+    if (!item) return;
+    const boosts = career.storeBoosts ?? {};
+    const club = contractClub;
+    const round = season?.currentRound ?? career.currentRound ?? 1;
+    if (career.coins < item.cost) {
+      showNotice(`${item.name} تمنه ${item.cost} كوين، معاك ${career.coins}.`);
+      return;
+    }
+    if ((id === "recovery" || id === "physio" || id === "youth") && !club) {
+      showNotice("لازم تكون مدرب نادٍ الأول عشان تستفيد من ده.");
+      return;
+    }
+    if (id === "recovery" && boosts.recoveryKey) {
+      const [y, r] = boosts.recoveryKey.split("-").map(Number);
+      if (y === career.seasonYear && round - (r ?? 0) < 4) {
+        showNotice(`جلسة الاستشفاء متاحة مرة كل 4 جولات. فاضل ${4 - (round - (r ?? 0))} جولات.`);
+        return;
+      }
+    }
+    if (id === "physio") {
+      if (boosts.physioKey === `${career.seasonYear}-${round}`) {
+        showNotice("العلاج المكثف متاح مرة واحدة كل جولة.");
+        return;
+      }
+      const entry = club && season && season.myClubId === club.id && playerName
+        ? season.unavailable[club.id]?.[playerName] : undefined;
+      if (!entry) {
+        showNotice("اختار لاعباً مصاباً أو موقوفاً من القائمة الأول.");
+        return;
+      }
+    }
+    if (id === "fans" && boosts.fanYear === career.seasonYear) {
+      showNotice("عملت حملة جماهيرية الموسم ده خلاص. الحملة الجاية الموسم اللي جاي.");
+      return;
+    }
+    if (id === "fans" && career.popularity >= 100) {
+      showNotice("شعبيتك 100% أصلاً يا كابتن، الحملة مش هتزود حاجة.");
+      return;
+    }
+    if (id === "youth" && boosts.youthYear === career.seasonYear) {
+      showNotice("ركزت على الناشئين الموسم ده خلاص. المرة الجاية الموسم اللي جاي.");
+      return;
+    }
+    if (id === "scoutdeal" && boosts.scoutDeal) {
+      showNotice("عندك تقرير كشاف خاص محفوظ أصلاً، هيتخصم من أول صفقة شراء جاية.");
+      return;
+    }
+    if (id === "shield" && boosts.sackShield) {
+      showNotice("عندك درع ثقة محفوظ أصلاً، هيحميك من أول إقالة.");
+      return;
+    }
+    let detail = "";
+    updateCareer((d) => {
+      d.coins -= item.cost;
+      d.storeBoosts = { ...(d.storeBoosts ?? {}) };
+      if (id === "recovery" && club) {
+        d.storeBoosts.recoveryKey = `${d.seasonYear}-${round}`;
+        const fitness: Record<string, number> = { ...(d.fitness ?? {}) };
+        let helped = 0;
+        for (const player of club.players) {
+          const key = eff.keyOf.get(`${club.id}|${player.name}`);
+          if (!key) continue;
+          const current = fitness[key] ?? 100;
+          if (current >= 99.5) continue;
+          helped += 1;
+          const next = Math.min(100, current + 18);
+          if (next >= 99.5) delete fitness[key];
+          else fitness[key] = next;
+        }
+        d.fitness = fitness;
+        detail = helped > 0
+          ? `لياقة ${helped} من لاعبيك زادت 18 نقطة (لحد 100).`
+          : "فريقك كان في لياقة كاملة أصلاً.";
+        pushLog(d, `جلسة استشفاء شاملة لفريق ${club.nameAr} مقابل ${item.cost} كوين.`);
+      } else if (id === "physio" && club && playerName) {
+        d.storeBoosts.physioKey = `${d.seasonYear}-${round}`;
+        const key = eff.keyOf.get(`${club.id}|${playerName}`);
+        if (key && d.formDip) delete d.formDip[key];
+        pushLog(d, `علاج مكثف لـ${playerName} مقابل ${item.cost} كوين: غيابه قل جولتين.`);
+      } else if (id === "fans") {
+        d.storeBoosts.fanYear = d.seasonYear;
+        d.popularity = Math.min(100, d.popularity + 4);
+        detail = `شعبيتك بقت ${Math.round(d.popularity)}%.`;
+        pushLog(d, `حملة جماهيرية مقابل ${item.cost} كوين: الشعبية +4.`);
+        addPress(d, `${d.managerName} يفتح أبواب التدريب للجماهير`,
+          `نظم ${d.managerName} لقاءً مفتوحاً مع جماهير فريقه، في خطوة لاقت ترحيباً واسعاً ورفعت شعبيته.`,
+          "fans", season?.currentRound ?? null);
+      } else if (id === "youth" && club) {
+        d.storeBoosts.youthYear = d.seasonYear;
+        let helped = 0;
+        for (const player of club.players) {
+          if ((player.age ?? 26) > 21) continue;
+          const key = eff.keyOf.get(`${club.id}|${player.name}`);
+          if (!key) continue;
+          helped += 1;
+          d.growth[key] = Math.min(4.5, (d.growth[key] ?? 0) + 0.35);
+        }
+        detail = helped > 0
+          ? `${helped} من ناشئيك (21 سنة أو أقل) خدوا دفعة نمو.`
+          : "مفيش لاعبين 21 سنة أو أقل في فريقك حالياً.";
+        pushLog(d, `تركيز على الناشئين في ${club.nameAr} مقابل ${item.cost} كوين.`);
+      } else if (id === "scoutdeal") {
+        d.storeBoosts.scoutDeal = true;
+        detail = "خصم إضافي 5% هيتطبق على أول صفقة شراء تتمها.";
+        pushLog(d, `اشتريت تقرير كشاف خاص بـ${item.cost} كوين: خصم 5% على أول صفقة شراء.`);
+      } else if (id === "shield") {
+        d.storeBoosts.sackShield = true;
+        detail = "هيحميك من أول إقالة، وبعدها يخلص.";
+        pushLog(d, `اشتريت درع الثقة بـ${item.cost} كوين: حماية من إقالة واحدة.`);
+      }
+    });
+    if (id === "physio" && club && playerName && season && season.myClubId === club.id) {
+      const next: SeasonState = JSON.parse(JSON.stringify(season)) as SeasonState;
+      const byPlayer = next.unavailable[club.id] ?? {};
+      const entry = byPlayer[playerName];
+      if (entry) {
+        entry.roundsLeft -= 2;
+        if (entry.roundsLeft <= 0) delete byPlayer[playerName];
+        if (Object.keys(byPlayer).length === 0) delete next.unavailable[club.id];
+        else next.unavailable[club.id] = byPlayer;
+        persistSeason(next);
+        detail = entry.roundsLeft <= 0
+          ? `${playerName} بقى جاهز من المباراة الجاية!`
+          : `غياب ${playerName} بقى ${entry.roundsLeft} ${entry.roundsLeft === 1 ? "جولة" : "جولات"} بس.`;
+      }
+    }
+    showNotice(`${item.icon} ${item.name} تم! -${item.cost} كوين${detail ? ` · ${detail}` : ""}`);
+  }
+
   /**
    * Paid player upgrade from his stats card: +1 rating (attributes rise
    * with it), first upgrade 5 coins, doubling per upgrade of the same
@@ -4817,6 +4977,7 @@ export function App() {
           onClub={() => setScreen("club")}
           onNotifications={() => setScreen("notifications")}
           onPress={() => setScreen("press")}
+          onStore={() => setScreen("store")}
           username={account?.username ?? null}
           onTutorial={() => setScreen("tutorial")}
           onAcceptRenewal={(n) => deferHeavy("⏳ جاري تجديد العقد وتجهيز الموسم الجديد...", () => acceptRenewal(n))}
@@ -5018,14 +5179,27 @@ export function App() {
           onSign={(seasons) => deferHeavy("⏳ جاري توقيع العقد وتجهيز فريقك...", () => signContract(resolveClub(contractClubId) as Club, seasons))}
         />
       )}
+      {screen === "store" && (
+        <StoreScreen
+          career={career}
+          club={contractClub ?? myClub}
+          season={season}
+          onBack={() => setScreen("home")}
+          onBuyLicense={buyLicense}
+          onBuyFormation={(f) => { buyFormation(f); }}
+          onBuyPreset={(id) => { buyPreset(id); }}
+          onBuyStaff={buyStaff}
+          onBuyConsumable={buyConsumable}
+          onBuyCosmetic={buyCosmetic}
+          onBuyBoost={buyStoreBoost}
+          onUpgradePlayer={upgradePlayer}
+        />
+      )}
       {screen === "profile" && (
         <ProfileScreen
           career={career}
           contractClub={contractClub}
           onBack={() => setScreen("home")}
-          onBuyLicense={buyLicense}
-          onBuyFormation={(f) => { buyFormation(f); }}
-          onBuyPreset={(id) => { buyPreset(id); }}
           onSaveIdentity={(name, age) => updateCareer((d) => {
             d.managerName = name;
             if (!d.ageLocked) {
@@ -5035,9 +5209,6 @@ export function App() {
                 `عمرك اتثبت عند ${age} سنة وهيزيد سنة مع كل موسم جديد، ومش هيتغير يدوياً تاني.`, null);
             }
           })}
-          onBuyStaff={buyStaff}
-          onBuyConsumable={buyConsumable}
-          onBuyCosmetic={buyCosmetic}
           onDeleteCareer={deleteCareer}
           onShowCompletion={() => setShowCompletion(true)}
           account={account}
@@ -5496,6 +5667,7 @@ function HomeScreen(props: {
   onClub: () => void;
   onNotifications: () => void;
   onPress: () => void;
+  onStore: () => void;
   username: string | null;
   onTutorial: () => void;
   onAcceptRenewal: (seasons: number) => void;
@@ -5591,6 +5763,11 @@ function HomeScreen(props: {
                       {props.career.pressConference ? "!" : pressUnread}
                     </span>
                   )}
+                </button>
+                <button type="button" onClick={props.onStore}
+                  aria-label="المتجر: الرخص وكل مشتريات الكوين"
+                  className="relative flex h-11 w-11 items-center justify-center rounded-full border border-[#f5c542]/60 bg-[#f5c542]/20 text-xl backdrop-blur">
+                  <span aria-hidden>🛒</span>
                 </button>
                 <SoundToggle />
               </div>
@@ -7546,7 +7723,7 @@ function MatchScreen(props: {
                   <button key={f.id} type="button" disabled={locked}
                     onClick={() => props.onMatchFormation(f.id)}
                     aria-pressed={me.formation.id === f.id}
-                    aria-label={locked ? `خطة ${f.name} مقفولة، اشتريها بالكوين من ملف المدرب` : `خطة ${f.name}`}
+                    aria-label={locked ? `خطة ${f.name} مقفولة، اشتريها بالكوين من المتجر` : `خطة ${f.name}`}
                     className={`rounded-full px-3 py-1 text-sm font-bold disabled:opacity-45 ${me.formation.id === f.id ? "bg-[var(--accent)] text-[var(--on-accent)]" : "border border-[var(--border)] bg-[var(--bg)]"}`}>
                     {f.name}{locked ? " 🔒" : ""}
                   </button>
@@ -9970,7 +10147,7 @@ function CountriesScreen(props: {
       </div>
       <p className="mt-4 text-center text-xs text-[var(--dim)]">
         أندية النخبة في أوروبا محتاجة أعلى رخصة (Pro) وشعبية عالية.
-        ارفع رخصتك من ملف المدرب بالخبرة والكوين.
+        ارفع رخصتك من المتجر بالخبرة والكوين.
       </p>
     </main>
   );
@@ -10010,7 +10187,7 @@ function ContractScreen(props: {
       {!canSign && (
         <p className="mt-4 rounded-2xl border border-[var(--danger)] bg-[var(--surface)] p-4 font-bold">
           {career.license < needLicense
-            ? `النادي ده محتاج ${licenseByLevel(needLicense).name} على الأقل، ورخصتك الحالية ${licenseByLevel(career.license).name}. ارفع رخصتك من ملف المدرب.`
+            ? `النادي ده محتاج ${licenseByLevel(needLicense).name} على الأقل، ورخصتك الحالية ${licenseByLevel(career.license).name}. ارفع رخصتك من المتجر 🛒 فوق في الرئيسية.`
             : `شعبيتك ${Math.round(career.popularity)}% أقل من المطلوب (${needPop}%). حقق نتائج مع نادٍ أصغر وارجع.`}
         </p>
       )}
@@ -10204,17 +10381,424 @@ function CoachingHistory(props: { career: CareerState; contractClub: Club | null
   );
 }
 
-function ProfileScreen(props: {
+/**
+ * Coin store: every coin purchase in one place — licenses (only here,
+ * not in the manager profile), formations/tactics, staff, team
+ * services, new boosts, player upgrades and cosmetics. All buys call
+ * the same handlers/prices/limits as before and save immediately.
+ */
+function StoreScreen(props: {
   career: CareerState;
-  contractClub: Club | null;
+  club: Club | null;
+  season: SeasonState | null;
   onBack: () => void;
   onBuyLicense: () => void;
   onBuyFormation: (f: Formation) => void;
   onBuyPreset: (id: string) => void;
-  onSaveIdentity: (name: string, age: number) => void;
   onBuyStaff: (id: StaffId) => void;
   onBuyConsumable: (id: string) => void;
   onBuyCosmetic: (id: string) => void;
+  onBuyBoost: (id: StoreBoostId, playerName?: string) => void;
+  onUpgradePlayer: (club: Club, player: Player) => void;
+}) {
+  const c = props.career;
+  const boosts = c.storeBoosts ?? {};
+  const nextLicense = LICENSES.find((l) => l.level === c.license + 1);
+  const round = props.season?.currentRound ?? c.currentRound ?? 1;
+  const [pending, setPending] = useState<{
+    label: string; cost: number; run: () => void;
+  } | null>(null);
+  const [upgradeName, setUpgradeName] = useState<string>("");
+  const [physioName, setPhysioName] = useState<string>("");
+
+  /** Confirm before spending; when the buy cannot succeed anyway
+   *  (not enough coins / missing XP) run it directly so the handler's
+   *  own explanatory notice shows instead of a pointless confirm. */
+  function ask(label: string, cost: number, run: () => void, canSucceed = true) {
+    if (!canSucceed || c.coins < cost) { run(); return; }
+    setPending({ label, cost, run });
+  }
+
+  const squad = props.club
+    ? [...props.club.players].sort((a, b) => b.rating - a.rating) : [];
+  const upgradePlayer = squad.find((p) => p.name === upgradeName) ?? squad[0] ?? null;
+  const unavailable = props.club && props.season
+    && props.season.myClubId === props.club.id
+    ? Object.entries(props.season.unavailable[props.club.id] ?? {})
+      .map(([name, e]) => ({ name, roundsLeft: e.roundsLeft, note: e.note }))
+      .sort((a, b) => b.roundsLeft - a.roundsLeft)
+    : [];
+  const physioPlayer = unavailable.find((x) => x.name === physioName)
+    ?? unavailable[0] ?? null;
+
+  function boostStatus(id: StoreBoostId): string | null {
+    if (id === "recovery" && boosts.recoveryKey) {
+      const [y, r] = boosts.recoveryKey.split("-").map(Number);
+      if (y === c.seasonYear && round - (r ?? 0) < 4) {
+        return `متاحة بعد ${4 - (round - (r ?? 0))} جولات`;
+      }
+    }
+    if (id === "physio" && boosts.physioKey === `${c.seasonYear}-${round}`) {
+      return "استخدمته الجولة دي";
+    }
+    if (id === "fans" && boosts.fanYear === c.seasonYear) return "تم الموسم ده ✓";
+    if (id === "youth" && boosts.youthYear === c.seasonYear) return "تم الموسم ده ✓";
+    if (id === "scoutdeal" && boosts.scoutDeal) return "محفوظ عندك ✓";
+    if (id === "shield" && boosts.sackShield) return "محفوظ عندك ✓";
+    return null;
+  }
+
+  const buyBtn = "shrink-0 rounded-xl bg-[var(--gold)] px-3 py-2 font-bold text-black disabled:opacity-40";
+  const rowCls = "flex items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3";
+
+  return (
+    <main className="mx-auto max-w-3xl px-4 pb-28">
+      <header className="flex items-center gap-3 pt-6">
+        <button type="button" onClick={props.onBack} aria-label="رجوع"
+          className="shrink-0 whitespace-nowrap rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1">
+          → رجوع
+        </button>
+        <h2 className="font-display text-2xl font-bold">🛒 المتجر</h2>
+        <span className="font-display ms-auto flex items-center gap-1.5 rounded-full border border-[#f5c542]/50 bg-[#f5c542]/15 px-3.5 py-2 font-extrabold text-[#ffd968]"
+          aria-label={`رصيدك ${c.coins} كوين`}>
+          <span aria-hidden>🪙</span> {c.coins}
+        </span>
+      </header>
+      <p className="mt-2 text-sm text-[var(--dim)]">
+        كل اللي تقدر تشتريه بالكوين في مكان واحد: الرخص والخطط والتكتيكات
+        والطاقم والخدمات وترقية اللاعبين. الكوين بتتجمع من الفوز والمهام
+        اليومية ورواتب العقود والبطولات، فاصرفها بحكمة.
+      </p>
+
+      <SectionTitle>رخصة التدريب</SectionTitle>
+      <div className="space-y-2">
+        {LICENSES.map((lic) => {
+          const owned = c.license >= lic.level;
+          const isNext = nextLicense?.level === lic.level;
+          return (
+            <div key={lic.level}
+              className={`flex items-center gap-3 rounded-2xl border p-3 ${
+                owned ? "border-[var(--accent)] bg-[var(--surface2)]"
+                : "border-[var(--border)] bg-[var(--surface)]"
+              }`}>
+              <span aria-hidden className="text-2xl">{owned ? "🎓" : "🔒"}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-bold">
+                  {lic.name}{owned ? " ✓ مملوكة" : isNext ? "" : " · مقفولة"}
+                </span>
+                <span className="block text-sm text-[var(--dim)]">{lic.desc}</span>
+                {!owned && (
+                  <span className="block text-xs text-[var(--dim)]">
+                    محتاجة {lic.xpRequired} خبرة (معاك {c.xp}) و{lic.coinCost} كوين (معاك {c.coins})
+                    {!isNext && " · اشتري الرخصة اللي قبلها الأول"}
+                  </span>
+                )}
+              </span>
+              {isNext && (
+                <button type="button"
+                  onClick={() => ask(lic.name, lic.coinCost, props.onBuyLicense,
+                    c.xp >= lic.xpRequired)}
+                  aria-label={`شراء ${lic.name} بـ${lic.coinCost} كوين`}
+                  className={buyBtn}>
+                  اشتري {lic.coinCost}🪙
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+      <p className="mt-2 text-sm text-[var(--dim)]">
+        الخبرة بتزيد من المباريات وتحقيق مهام الإدارة والبطولات.
+      </p>
+
+      <SectionTitle>الخطط والتكتيكات</SectionTitle>
+      <div className="space-y-2">
+        {FORMATIONS.filter((f) => f.cost).map((f) => {
+          const owned = c.ownedFormations.includes(f.id);
+          return (
+            <div key={f.id} className={rowCls}>
+              <span className="min-w-0 flex-1">
+                <span className="block font-bold">خطة {f.name}{owned ? " ✓ مملوكة" : ""}</span>
+                <span className="block text-sm text-[var(--dim)]">{f.desc}</span>
+              </span>
+              {!owned && (
+                <button type="button"
+                  onClick={() => ask(`خطة ${f.name}`, f.cost ?? 0,
+                    () => props.onBuyFormation(f))}
+                  aria-label={`شراء خطة ${f.name} بـ${f.cost} كوين`}
+                  className={buyBtn}>
+                  {f.cost}🪙
+                </button>
+              )}
+            </div>
+          );
+        })}
+        {TACTIC_PRESETS.filter((preset) => preset.cost).map((preset) => {
+          const owned = c.ownedPresets.includes(preset.id);
+          return (
+            <div key={preset.id} className={rowCls}>
+              <span className="min-w-0 flex-1">
+                <span className="block font-bold">تكتيك {preset.name}{owned ? " ✓ مملوكة" : ""}</span>
+                <span className="block text-sm text-[var(--dim)]">{preset.desc}</span>
+              </span>
+              {!owned && (
+                <button type="button"
+                  onClick={() => ask(`تكتيك ${preset.name}`, preset.cost ?? 0,
+                    () => props.onBuyPreset(preset.id))}
+                  aria-label={`شراء تكتيك ${preset.name} بـ${preset.cost} كوين`}
+                  className={buyBtn}>
+                  {preset.cost}🪙
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <SectionTitle>ترقية اللاعبين</SectionTitle>
+      {props.club && upgradePlayer ? (
+        <div className="rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
+          <p className="text-sm text-[var(--dim)]">
+            اختر لاعباً من {props.club.nameAr} ورقّي قوته +1 (وصفاته معاها).
+            أول ترقية بـ5 كوين وبتتضاعف مع كل ترقية لنفس اللاعب، ولكل لاعب
+            حد أقصى حسب قوته الأصلية.
+          </p>
+          <label className="mt-3 block">
+            <span className="mb-1 block text-sm font-bold">اللاعب</span>
+            <select value={upgradePlayer.name}
+              onChange={(e) => setUpgradeName(e.target.value)}
+              aria-label="اختر لاعباً للترقية"
+              className="w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 font-bold">
+              {squad.map((p) => (
+                <option key={p.name} value={p.name}>
+                  {p.name} · {positionLabel(p)} · قوة {p.rating}
+                  {(p.upgrades ?? 0) > 0 ? ` · اترقى ×${p.upgrades}` : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+          {(() => {
+            const cap = upgradePlayer.upgradeCap ?? PLAYER_MAX_RATING;
+            const cost = playerUpgradeCost(upgradePlayer.upgrades ?? 0);
+            const atCap = upgradePlayer.rating >= cap;
+            return (
+              <div className="mt-3 flex items-center gap-3">
+                <span className="min-w-0 flex-1 text-sm">
+                  <b>{upgradePlayer.name}</b> · القوة {upgradePlayer.rating}
+                  <span className="text-[var(--dim)]"> / الحد الأقصى {cap}</span>
+                  {!atCap && (
+                    <span className="block text-[var(--dim)]">
+                      الترقية الجاية: {upgradePlayer.rating} ← {upgradePlayer.rating + 1}
+                      {" "}بـ{cost} كوين، واللي بعدها بـ{cost * 2}
+                    </span>
+                  )}
+                </span>
+                <button type="button" disabled={atCap}
+                  onClick={() => ask(
+                    `ترقية ${upgradePlayer.name} لقوة ${upgradePlayer.rating + 1}`,
+                    cost,
+                    () => props.onUpgradePlayer(props.club as Club, upgradePlayer))}
+                  aria-label={atCap
+                    ? `${upgradePlayer.name} وصل للحد الأقصى ${cap}`
+                    : `ترقية ${upgradePlayer.name} مقابل ${cost} كوين`}
+                  className={buyBtn}>
+                  {atCap ? "أعلى قوة ✓" : `⬆️ ${cost}🪙`}
+                </button>
+              </div>
+            );
+          })()}
+        </div>
+      ) : (
+        <p className="rounded-2xl border border-dashed border-[var(--border)] p-5 text-center text-[var(--dim)]">
+          اختر نادياً ووقع عقدك الأول عشان ترقّي لاعبيك من هنا.
+        </p>
+      )}
+
+      <SectionTitle>طاقمك الفني</SectionTitle>
+      <p className="mb-2 text-sm text-[var(--dim)]">
+        الطاقم الفني بيفرق فعلاً في المباريات والخبرة والصفقات والشعبية،
+        ويفضل معاك طول المسيرة.
+      </p>
+      <div className="space-y-2">
+        {STAFF_INFO.map((info) => {
+          const level = c.staff?.[info.id] ?? 0;
+          const cost = level < STAFF_MAX ? staffCost(level) : null;
+          return (
+            <div key={info.id} className={rowCls}>
+              <span aria-hidden className="text-2xl">{info.icon}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-bold">
+                  {info.name}{" "}
+                  <span className="text-[var(--gold)]" aria-label={`المستوى ${level} من ${STAFF_MAX}`}>
+                    {"★".repeat(level)}<span className="text-[var(--dim)]">{"★".repeat(STAFF_MAX - level)}</span>
+                  </span>
+                </span>
+                <span className="block text-sm text-[var(--dim)]">{info.desc(level)}</span>
+                {cost !== null && (
+                  <span className="block text-xs text-[var(--dim)]">
+                    المستوى اللي جاي: {info.desc(level + 1)}
+                  </span>
+                )}
+              </span>
+              {cost !== null ? (
+                <button type="button"
+                  onClick={() => ask(`${info.name} مستوى ${level + 1}`, cost,
+                    () => props.onBuyStaff(info.id))}
+                  aria-label={`تطوير ${info.name} للمستوى ${level + 1} بـ${cost} كوين`}
+                  className={buyBtn}>
+                  {cost}🪙
+                </button>
+              ) : (
+                <span className="shrink-0 font-bold text-[var(--accent)]">أعلى مستوى ✓</span>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      <SectionTitle>خدمات للفريق</SectionTitle>
+      <div className="space-y-2">
+        {CONSUMABLES.map((item) => {
+          const usedThisSeason =
+            (item.id === "camp" && c.campYear === c.seasonYear)
+            || (item.id === "course" && c.courseYear === c.seasonYear);
+          return (
+            <div key={item.id} className={rowCls}>
+              <span aria-hidden className="text-2xl">{item.icon}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-bold">{item.name}</span>
+                <span className="block text-sm text-[var(--dim)]">{item.desc}</span>
+              </span>
+              <button type="button" disabled={usedThisSeason}
+                onClick={() => ask(item.name, item.cost,
+                  () => props.onBuyConsumable(item.id))}
+                aria-label={usedThisSeason ? `${item.name}: استخدمته هذا الموسم` : `شراء ${item.name} بـ${item.cost} كوين`}
+                className={buyBtn}>
+                {usedThisSeason ? "تم ✓" : `${item.cost}🪙`}
+              </button>
+            </div>
+          );
+        })}
+        <div className={rowCls}>
+          <span aria-hidden className="text-2xl">🔁</span>
+          <span className="min-w-0 flex-1">
+            <span className="block font-bold">إعادة مباراة</span>
+            <span className="block text-sm text-[var(--dim)]">
+              خسرت أو اتعادلت؟ إعادة المباراة بـ5 كوين من شاشة المباراة نفسها
+              بعد النتيجة، والنتيجة القديمة بتتلغي.
+            </span>
+          </span>
+          <span className="shrink-0 font-bold text-[var(--gold)]">5🪙</span>
+        </div>
+      </div>
+
+      <SectionTitle>مزايا جديدة ⭐</SectionTitle>
+      <div className="space-y-2">
+        {STORE_BOOSTS.map((item) => {
+          const status = boostStatus(item.id);
+          return (
+            <div key={item.id} className={rowCls}>
+              <span aria-hidden className="text-2xl">{item.icon}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-bold">{item.name}</span>
+                <span className="block text-sm text-[var(--dim)]">{item.desc}</span>
+                {item.id === "physio" && (
+                  unavailable.length > 0 && physioPlayer ? (
+                    <select value={physioPlayer.name}
+                      onChange={(e) => setPhysioName(e.target.value)}
+                      aria-label="اختر اللاعب المصاب أو الموقوف للعلاج المكثف"
+                      className="mt-2 w-full rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2 font-bold">
+                      {unavailable.map((x) => (
+                        <option key={x.name} value={x.name}>
+                          {x.name} · غياب {x.roundsLeft} {x.roundsLeft === 1 ? "جولة" : "جولات"}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <span className="mt-1 block text-xs text-[var(--dim)]">
+                      مفيش مصابين أو موقوفين في فريقك دلوقتي.
+                    </span>
+                  )
+                )}
+              </span>
+              <button type="button" disabled={status !== null
+                  || (item.id === "physio" && !physioPlayer)}
+                onClick={() => ask(item.name, item.cost,
+                  () => props.onBuyBoost(item.id,
+                    item.id === "physio" ? physioPlayer?.name : undefined))}
+                aria-label={status
+                  ? `${item.name}: ${status}`
+                  : `شراء ${item.name} بـ${item.cost} كوين`}
+                className={buyBtn}>
+                {status ?? `${item.cost}🪙`}
+              </button>
+            </div>
+          );
+        })}
+      </div>
+
+      <SectionTitle>ممتلكات المدرب (أهداف تجميع)</SectionTitle>
+      <div className="space-y-2">
+        {COSMETICS.map((item) => {
+          const owned = c.ownedCosmetics.includes(item.id);
+          return (
+            <div key={item.id} className={`flex items-center gap-3 rounded-2xl border p-3 ${
+              owned ? "border-[var(--gold)] bg-[var(--surface2)]" : "border-[var(--border)] bg-[var(--surface)]"
+            }`}>
+              <span aria-hidden className="text-2xl">{item.icon}</span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-bold">{item.name}{owned ? " ✓ مملوكة" : ""}</span>
+                <span className="block text-sm text-[var(--dim)]">{item.desc}</span>
+              </span>
+              {!owned && (
+                <button type="button"
+                  onClick={() => ask(item.name, item.cost,
+                    () => props.onBuyCosmetic(item.id))}
+                  aria-label={`شراء ${item.name} بـ${item.cost} كوين`}
+                  className={buyBtn}>
+                  {item.cost}🪙
+                </button>
+              )}
+            </div>
+          );
+        })}
+      </div>
+
+      {pending && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 sm:items-center"
+          role="dialog" aria-modal="true" aria-label="تأكيد الشراء">
+          <div className="w-full max-w-sm rounded-3xl border border-[var(--gold)] bg-[var(--surface)] p-5 text-center">
+            <div aria-hidden className="text-4xl">🛒</div>
+            <p className="font-display mt-2 text-lg font-extrabold">
+              تشتري {pending.label} بـ{pending.cost} كوين؟
+            </p>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              رصيدك {c.coins} كوين، وهيبقى {c.coins - pending.cost} بعد الشراء.
+            </p>
+            <div className="mt-4 grid grid-cols-2 gap-2">
+              <button type="button"
+                onClick={() => { const run = pending.run; setPending(null); run(); }}
+                aria-label={`أيوه، اشتري ${pending.label} بـ${pending.cost} كوين`}
+                className="rounded-xl bg-[var(--gold)] py-3 font-extrabold text-black">
+                أيوه، اشتري
+              </button>
+              <button type="button" onClick={() => setPending(null)}
+                className="rounded-xl border border-[var(--border)] py-3 font-extrabold">
+                إلغاء
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </main>
+  );
+}
+
+function ProfileScreen(props: {
+  career: CareerState;
+  contractClub: Club | null;
+  onBack: () => void;
+  onSaveIdentity: (name: string, age: number) => void;
   onDeleteCareer: () => void;
   onShowCompletion: () => void;
   account: AccountInfo | null;
@@ -10236,7 +10820,6 @@ function ProfileScreen(props: {
   const [giftMessage, setGiftMessage] = useState<{
     ok: boolean; text: string;
   } | null>(null);
-  const nextLicense = LICENSES.find((l) => l.level === c.license + 1);
   const r = c.record;
   const winPct = r.played > 0 ? Math.round((r.won / r.played) * 100) : 0;
   const goalsPerMatch = r.played > 0 ? (r.gf / r.played).toFixed(2) : "0.00";
@@ -10483,169 +11066,6 @@ function ProfileScreen(props: {
       <p className="mt-2 text-sm text-[var(--dim)]">
         فارق الأهداف {r.gf - r.ga >= 0 ? "+" : ""}{r.gf - r.ga} · معدل الاستقبال {concededPerMatch} هدف/مباراة
       </p>
-
-      <SectionTitle>رخصة التدريب</SectionTitle>
-      <div className="space-y-2">
-        {LICENSES.map((lic) => {
-          const owned = c.license >= lic.level;
-          const isNext = nextLicense?.level === lic.level;
-          return (
-            <div key={lic.level}
-              className={`flex items-center gap-3 rounded-2xl border p-3 ${
-                owned ? "border-[var(--accent)] bg-[var(--surface2)]"
-                : "border-[var(--border)] bg-[var(--surface)]"
-              }`}>
-              <span aria-hidden className="text-2xl">{owned ? "🎓" : "🔒"}</span>
-              <span className="min-w-0 flex-1">
-                <span className="block font-bold">
-                  {lic.name}{owned ? " ✓" : ""}
-                </span>
-                <span className="block text-sm text-[var(--dim)]">{lic.desc}</span>
-                {!owned && (
-                  <span className="block text-xs text-[var(--dim)]">
-                    محتاجة {lic.xpRequired} خبرة (معاك {c.xp}) و{lic.coinCost} كوين (معاك {c.coins})
-                  </span>
-                )}
-              </span>
-              {isNext && (
-                <button type="button" onClick={props.onBuyLicense}
-                  aria-label={`شراء ${lic.name} بـ${lic.coinCost} كوين`}
-                  className="shrink-0 rounded-xl bg-[var(--gold)] px-3 py-2 font-bold text-black">
-                  اشتري {lic.coinCost}🪙
-                </button>
-              )}
-            </div>
-          );
-        })}
-      </div>
-      <p className="mt-2 text-sm text-[var(--dim)]">
-        الخبرة بتزيد من المباريات وتحقيق مهام الإدارة والبطولات، والكوين من
-        التسجيل اليومي والفوز والمهام ورواتب العقود.
-      </p>
-
-      <SectionTitle>متجر الخطط والتكتيكات</SectionTitle>
-      <div className="space-y-2">
-        {FORMATIONS.filter((f) => f.cost).map((f) => {
-          const owned = c.ownedFormations.includes(f.id);
-          return (
-            <div key={f.id} className="flex items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
-              <span className="min-w-0 flex-1">
-                <span className="block font-bold">خطة {f.name}{owned ? " ✓" : ""}</span>
-                <span className="block text-sm text-[var(--dim)]">{f.desc}</span>
-              </span>
-              {!owned && (
-                <button type="button" onClick={() => props.onBuyFormation(f)}
-                  aria-label={`شراء خطة ${f.name} بـ${f.cost} كوين`}
-                  className="shrink-0 rounded-xl bg-[var(--gold)] px-3 py-2 font-bold text-black">
-                  {f.cost}🪙
-                </button>
-              )}
-            </div>
-          );
-        })}
-        {TACTIC_PRESETS.filter((preset) => preset.cost).map((preset) => {
-          const owned = c.ownedPresets.includes(preset.id);
-          return (
-            <div key={preset.id} className="flex items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
-              <span className="min-w-0 flex-1">
-                <span className="block font-bold">تكتيك {preset.name}{owned ? " ✓" : ""}</span>
-                <span className="block text-sm text-[var(--dim)]">{preset.desc}</span>
-              </span>
-              {!owned && (
-                <button type="button" onClick={() => props.onBuyPreset(preset.id)}
-                  aria-label={`شراء تكتيك ${preset.name} بـ${preset.cost} كوين`}
-                  className="shrink-0 rounded-xl bg-[var(--gold)] px-3 py-2 font-bold text-black">
-                  {preset.cost}🪙
-                </button>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      <SectionTitle>طاقمك الفني (بالكوين)</SectionTitle>
-      <p className="mb-2 text-sm text-[var(--dim)]">
-        الكوين صعبة التجميع، فاصرفها بحكمة: الطاقم الفني بيفرق فعلاً في
-        المباريات والخبرة والصفقات والشعبية، ويفضل معاك طول المسيرة.
-      </p>
-      <div className="space-y-2">
-        {STAFF_INFO.map((info) => {
-          const level = c.staff?.[info.id] ?? 0;
-          const cost = level < STAFF_MAX ? staffCost(level) : null;
-          return (
-            <div key={info.id} className="flex items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
-              <span aria-hidden className="text-2xl">{info.icon}</span>
-              <span className="min-w-0 flex-1">
-                <span className="block font-bold">
-                  {info.name}{" "}
-                  <span className="text-[var(--gold)]" aria-label={`المستوى ${level} من ${STAFF_MAX}`}>
-                    {"★".repeat(level)}<span className="text-[var(--dim)]">{"★".repeat(STAFF_MAX - level)}</span>
-                  </span>
-                </span>
-                <span className="block text-sm text-[var(--dim)]">{info.desc(level)}</span>
-              </span>
-              {cost !== null ? (
-                <button type="button" onClick={() => props.onBuyStaff(info.id)}
-                  aria-label={`تطوير ${info.name} للمستوى ${level + 1} بـ${cost} كوين`}
-                  className="shrink-0 rounded-xl bg-[var(--gold)] px-3 py-2 font-bold text-black">
-                  {cost}🪙
-                </button>
-              ) : (
-                <span className="shrink-0 font-bold text-[var(--accent)]">أعلى مستوى ✓</span>
-              )}
-            </div>
-          );
-        })}
-      </div>
-
-      <SectionTitle>خدمات للفريق (بالكوين)</SectionTitle>
-      <div className="space-y-2">
-        {CONSUMABLES.map((item) => {
-          const usedThisSeason =
-            (item.id === "camp" && c.campYear === c.seasonYear)
-            || (item.id === "course" && c.courseYear === c.seasonYear);
-          return (
-            <div key={item.id} className="flex items-center gap-3 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-3">
-              <span aria-hidden className="text-2xl">{item.icon}</span>
-              <span className="min-w-0 flex-1">
-                <span className="block font-bold">{item.name}</span>
-                <span className="block text-sm text-[var(--dim)]">{item.desc}</span>
-              </span>
-              <button type="button" disabled={usedThisSeason}
-                onClick={() => props.onBuyConsumable(item.id)}
-                aria-label={usedThisSeason ? `${item.name}: استخدمته هذا الموسم` : `شراء ${item.name} بـ${item.cost} كوين`}
-                className="shrink-0 rounded-xl bg-[var(--gold)] px-3 py-2 font-bold text-black disabled:opacity-40">
-                {usedThisSeason ? "تم ✓" : `${item.cost}🪙`}
-              </button>
-            </div>
-          );
-        })}
-      </div>
-
-      <SectionTitle>ممتلكات المدرب (أهداف تجميع)</SectionTitle>
-      <div className="space-y-2">
-        {COSMETICS.map((item) => {
-          const owned = c.ownedCosmetics.includes(item.id);
-          return (
-            <div key={item.id} className={`flex items-center gap-3 rounded-2xl border p-3 ${
-              owned ? "border-[var(--gold)] bg-[var(--surface2)]" : "border-[var(--border)] bg-[var(--surface)]"
-            }`}>
-              <span aria-hidden className="text-2xl">{item.icon}</span>
-              <span className="min-w-0 flex-1">
-                <span className="block font-bold">{item.name}{owned ? " ✓" : ""}</span>
-                <span className="block text-sm text-[var(--dim)]">{item.desc}</span>
-              </span>
-              {!owned && (
-                <button type="button" onClick={() => props.onBuyCosmetic(item.id)}
-                  aria-label={`شراء ${item.name} بـ${item.cost} كوين`}
-                  className="shrink-0 rounded-xl bg-[var(--gold)] px-3 py-2 font-bold text-black">
-                  {item.cost}🪙
-                </button>
-              )}
-            </div>
-          );
-        })}
-      </div>
 
       <SectionTitle>جوائز المدرب</SectionTitle>
       {(c.awards ?? []).filter((a) => a.title.includes("مدرب")).length === 0 ? (
@@ -11625,7 +12045,8 @@ function MarketTab(props: {
       props.showNotice(verdict.reason);
       return { accepted: false, message: verdict.reason };
     }
-    const scoutDiscount = 1 - (career.staff?.scout ?? 0) * 0.03;
+    const scoutDiscount = (1 - (career.staff?.scout ?? 0) * 0.03)
+      * (career.storeBoosts?.scoutDeal ? 0.95 : 1);
     const priceMineM = (priceSellerM / currencyOf(n.seller).fromEuroM)
       * currencyOf(club).fromEuroM * scoutDiscount;
     const signingBonus = Math.round(terms.wageM * terms.duration * 0.1 * 100) / 100;
@@ -11635,6 +12056,10 @@ function MarketTab(props: {
       return { accepted: false, message };
     }
     props.updateCareer((d) => {
+      if (d.storeBoosts?.scoutDeal) {
+        d.storeBoosts = { ...d.storeBoosts, scoutDeal: false };
+        pushLog(d, `تقرير الكشاف الخاص اتطبق: خصم إضافي 5% على صفقة ${n.player.name}.`);
+      }
       d.budgets[club.id] = budgetOf(d, club) - priceMineM - signingBonus;
       d.budgets[n.seller.id] = budgetOf(d, n.seller) + priceSellerM;
       movePlayer(d, {
@@ -12798,7 +13223,7 @@ const TUTORIAL_STEPS: {
   {
     icon: "🪙",
     title: "الكوين والرخصة والشعبية",
-    body: "الكوين عملتك أنت كمدرب: بتكسبها من الفوز والمهام اليومية ورواتب العقود والبطولات، وبتصرفها على رخصة التدريب والخطط والتكتيكات والطاقم الفني وخدمات الفريق.",
+    body: "الكوين عملتك أنت كمدرب: بتكسبها من الفوز والمهام اليومية ورواتب العقود والبطولات، وبتصرفها في المتجر 🛒 فوق في الرئيسية على رخصة التدريب والخطط والتكتيكات والطاقم الفني وخدمات الفريق وترقية اللاعبين.",
     bullets: [
       "الخبرة مع الكوين بيفتحوا الرخص B ثم A ثم Pro لأندية أكبر.",
       "الشعبية بتزيد بالبطولات والديربيات والمؤتمرات الصحفية، وبتنقص بالإقالة.",
@@ -12909,7 +13334,7 @@ function TutorialScreen(props: {
           ["إزاي أكسب كوين؟",
             "العب الماتشات بنفسك واكسب (التخطي ما بيجيبش كوين)، خلص المهام اليومية، واستلم المكافأة اليومية، وحقق مهام عقدك والبطولات."],
           ["ليه نادٍ كبير رافض يوقع معايا؟",
-            "غالباً رخصتك أو شعبيتك أقل من اللي النادي محتاجه. ارفع رخصتك من ملف المدرب بالخبرة والكوين، وكبر شعبيتك بالنتائج."],
+            "غالباً رخصتك أو شعبيتك أقل من اللي النادي محتاجه. ارفع رخصتك من المتجر بالخبرة والكوين، وكبر شعبيتك بالنتائج."],
           ["لاعب مهم مشي مني مجاناً، ليه؟",
             "عقده خلص ومتجددش. تابع «عقود اللاعبين» في إدارة النادي، وهننبهك في الرئيسية قبل ما يمشوا."],
           ["بياناتي محفوظة فين؟",

@@ -1308,6 +1308,41 @@ export const COSMETICS: Cosmetic[] = [
   { id: "statue", name: "تمثالك قدام الملعب", icon: "🗿", cost: 3000, desc: "الأساطير بس اللي ليهم تمثال. هدف بعيد يستاهل التجميع." },
 ];
 
+/** Extra coin-store boosts: small capped effects with cooldowns. */
+export type StoreBoostId =
+  | "recovery" | "physio" | "fans" | "youth" | "scoutdeal" | "shield";
+
+export interface StoreBoost {
+  id: StoreBoostId; name: string; icon: string; cost: number; desc: string;
+}
+
+export const STORE_BOOSTS: StoreBoost[] = [
+  {
+    id: "recovery", name: "جلسة استشفاء شاملة", icon: "🧊", cost: 90,
+    desc: "لياقة كل لاعبي ناديك +18 فوراً (لحد 100). مرة واحدة كل 4 جولات.",
+  },
+  {
+    id: "physio", name: "علاج مكثف للاعب", icon: "🏥", cost: 110,
+    desc: "اختر لاعباً مصاباً أو موقوفاً: غيابه يقل جولتين ويلغي هبوط مستواه عند العودة. مرة واحدة كل جولة.",
+  },
+  {
+    id: "fans", name: "حملة جماهيرية", icon: "📣", cost: 180,
+    desc: "لقاء مفتوح مع الجماهير: شعبيتك +4 فوراً. مرة واحدة كل موسم.",
+  },
+  {
+    id: "youth", name: "تركيز على الناشئين", icon: "🌱", cost: 150,
+    desc: "دفعة نمو للاعبي ناديك 21 سنة أو أقل. مرة واحدة كل موسم.",
+  },
+  {
+    id: "scoutdeal", name: "تقرير كشاف خاص", icon: "🔭", cost: 220,
+    desc: "خصم إضافي 5% على أول صفقة شراء تتمها (فوق خصم رئيس الكشافين)، ويُستهلك عند إتمام الصفقة. واحد محفوظ بس.",
+  },
+  {
+    id: "shield", name: "درع الثقة", icon: "🛡️", cost: 600,
+    desc: "يحميك من إقالة واحدة، سواء في منتصف الموسم أو نهايته، وبعدها يخلص. واحد محفوظ بس.",
+  },
+];
+
 // ------------------------------------------------------------------- renewal
 /** Board renewal offer waiting after a contract expired with good performance. */
 export interface RenewalOffer {
@@ -1789,6 +1824,20 @@ export interface CareerState {
   /** Season year the training camp / coaching course were last bought. */
   campYear: number | null;
   courseYear: number | null;
+  /** Coin-store boosts state (cooldowns + one-shot protections).
+   *  Optional so old saves load; defaults to {} on restore. */
+  storeBoosts?: {
+    /** `${seasonYear}-${round}` of last recovery session (4-round cooldown). */
+    recoveryKey?: string;
+    /** `${seasonYear}-${round}` of last intensive physio (once per round). */
+    physioKey?: string;
+    fanYear?: number | null;
+    youthYear?: number | null;
+    /** 5% off the next completed purchase, consumed on signing. */
+    scoutDeal?: boolean;
+    /** Saves the manager from one sacking, then consumed. */
+    sackShield?: boolean;
+  };
   /** Last league round a board check-in message was sent for. */
   lastBoardRound: number;
   /** Season year the league title was already celebrated early (clinched). */
@@ -1842,6 +1891,7 @@ export function defaultCareer(): CareerState {
     ownedCosmetics: [],
     campYear: null,
     courseYear: null,
+    storeBoosts: {},
     lastBoardRound: 0,
     clinchedYear: null,
     divisionMembers: {},
