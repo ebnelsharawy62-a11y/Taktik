@@ -412,6 +412,43 @@ export const api = {
     return { ok: !error };
   },
 
+  /** Claim the one-time global 30-season completion number. Safe before
+   *  the completion SQL has been run: returns rank null, never throws. */
+  async claimCareerCompletion(args: {
+    completedSeasons: number;
+    summary: unknown;
+  }): Promise<{ rank: number | null; unavailable: boolean }> {
+    if (!supabase || args.completedSeasons < 30) {
+      return { rank: null, unavailable: true };
+    }
+    const userId = await currentUserId();
+    if (!userId) return { rank: null, unavailable: true };
+    const { data, error } = await supabase.rpc("claim_career_completion", {
+      p_completed_seasons: args.completedSeasons,
+      p_summary: args.summary ?? {},
+    });
+    if (error || !data) return { rank: null, unavailable: true };
+    const row = Array.isArray(data) ? data[0] : data;
+    const rank = Number((row as { rank?: unknown } | undefined)?.rank);
+    return Number.isFinite(rank) && rank > 0
+      ? { rank, unavailable: false }
+      : { rank: null, unavailable: true };
+  },
+
+  async getCareerCompletion(): Promise<{ rank: number | null }> {
+    if (!supabase) return { rank: null };
+    const userId = await currentUserId();
+    if (!userId) return { rank: null };
+    const { data, error } = await supabase
+      .from("career_completions")
+      .select("rank")
+      .eq("user_id", userId)
+      .maybeSingle();
+    if (error || !data) return { rank: null };
+    const rank = Number((data as { rank?: unknown }).rank);
+    return { rank: Number.isFinite(rank) && rank > 0 ? rank : null };
+  },
+
   async clearHistory(_args: Record<string, never>): Promise<{ ok: boolean }> {
     if (!supabase) return { ok: false };
     const userId = await currentUserId();

@@ -467,7 +467,7 @@ export const COUNTRIES: Country[] = [
     relegationFrom: 29,
     competitions: [
       { id: "league", nameAr: "الدوري الكونغولي", kind: "league",
-        desc: "32 نادياً في مجموعتين (16+16) ذهاباً وإياباً داخل المجموعة، وأول 4 من كل مجموعة لدور البطولة الإقصائي. بطل ووصيف المجموعتين لدوري أبطال أفريقيا." },
+        desc: "30 نادياً في مجموعتين (16+14) ذهاباً وإياباً داخل المجموعة، مع جولات إضافية للمجموعة الأصغر حتى يلعب الجميع 30 مباراة، وأول 4 من كل مجموعة لدور البطولة الإقصائي. بطل ووصيف المجموعتين لدوري أبطال أفريقيا." },
       { id: "dr-congo-cup", nameAr: "كأس الكونغو", kind: "cup", desc: "خروج المغلوب من مباراة واحدة حتى النهائي." },
       { id: "caf-cl", nameAr: "دوري أبطال أفريقيا", kind: "continental", format: "groups",
         desc: `لأول مركزين في الترتيب العام. ${CAF_CL_DESC}`, qualifyFrom: 1, qualifyTo: 2 },
@@ -1634,6 +1634,34 @@ export interface IncomingOffer {
   seasonYear: number;
 }
 
+export interface CareerCompletionSummary {
+  managerName: string;
+  completedSeasons: number;
+  completedAtYear: number;
+  trophies: { title: string; count: number; seasons: string[] }[];
+  trophyCount: number;
+  clubs: string[];
+  managerAwards: { title: string; seasonLabel: string; clubName: string }[];
+  record: { played: number; won: number; drawn: number; lost: number; gf: number; ga: number };
+  winPct: number;
+  coins: number;
+  license: number;
+  popularity: number;
+  bestSeason: {
+    seasonLabel: string; clubName: string; position: number | null;
+    points: number | null; trophies: string[]; reason: string;
+  } | null;
+}
+
+export interface CareerCompletion {
+  completedSeasons: number;
+  completedAtYear: number;
+  /** Global completion number, once claimed from Supabase. */
+  globalRank: number | null;
+  celebrated: boolean;
+  summary: CareerCompletionSummary;
+}
+
 export interface CareerState {
   version: 1;
   managerName: string;
@@ -1767,6 +1795,10 @@ export interface CareerState {
   clinchedYear: number | null;
   /** leagueId -> club ids currently in that division (promotion/relegation). */
   divisionMembers: Record<string, string[]>;
+  /** League seasons whose end-of-season evaluation has run. */
+  completedSeasons: number;
+  /** 30-season completion celebration + historical global rank. */
+  completion: CareerCompletion | null;
 }
 
 export function defaultCareer(): CareerState {
@@ -1813,6 +1845,8 @@ export function defaultCareer(): CareerState {
     lastBoardRound: 0,
     clinchedYear: null,
     divisionMembers: {},
+    completedSeasons: 0,
+    completion: null,
     playerContracts: {},
     contractsEpochYear: 2026,
     transferLog: [],
@@ -1833,6 +1867,100 @@ export function defaultCareer(): CareerState {
     lastMonthlyAwardKey: null,
     lastSeasonPerformance: null,
   };
+}
+
+/** Seasons needed to finish the game and earn a global completion number. */
+export const CAREER_COMPLETION_SEASONS = 30;
+
+/** Estimate completed seasons for saves from before the explicit counter:
+ *  one evaluated-season history entry per finished league season. */
+export function estimateCompletedSeasons(career: CareerState): number {
+  const labels = new Set(
+    (career.coachingHistory ?? [])
+      .filter((h) => h.note.startsWith("المركز "))
+      .map((h) => h.seasonLabel),
+  );
+  return Math.max(labels.size, Math.max(0, career.seasonYear - 2026 - 1));
+}
+
+export function buildCareerCompletionSummary(
+  career: CareerState, completedSeasons: number,
+): CareerCompletionSummary {
+  const trophyGroups = new Map<string, string[]>();
+  for (const t of career.trophies ?? []) {
+    const list = trophyGroups.get(t.title) ?? [];
+    list.push(t.seasonLabel);
+    trophyGroups.set(t.title, list);
+  }
+  const evaluated = (career.coachingHistory ?? [])
+    .filter((h) => h.note.startsWith("المركز "));
+  let best: CareerCompletionSummary["bestSeason"] = null;
+  let bestScore = -Infinity;
+  for (const h of evaluated) {
+    const posMatch = h.note.match(/المركز (\d+)/);
+    const ptsMatch = h.note.match(/· (\d+) نقطة/);
+    const position = posMatch ? Number(posMatch[1]) : null;
+    const points = ptsMatch ? Number(ptsMatch[1]) : null;
+    const seasonTrophies = (career.trophies ?? [])
+      .filter((t) => t.seasonLabel === h.seasonLabel)
+      .map((t) => t.title);
+    const seasonAwards = (career.awards ?? [])
+      .filter((a) => a.seasonLabel === h.seasonLabel && a.title.includes("مدرب"));
+    const score = seasonTrophies.length * 100 + seasonAwards.length * 35
+      + Math.max(0, 24 - (position ?? 24)) * 3 + (points ?? 0);
+    if (score > bestScore) {
+      bestScore = score;
+      const reasons: string[] = [];
+      if (seasonTrophies.length > 0) reasons.push(`حقق ${seasonTrophies.join(" و")}`);
+      if (position !== null) reasons.push(`أنهى الدوري في المركز ${position}`);
+      if (points !== null) reasons.push(`جمع ${points} نقطة`);
+      if (seasonAwards.length > 0) reasons.push("وفاز بجائزة مدرب في الموسم نفسه");
+      best = {
+        seasonLabel: h.seasonLabel, clubName: h.clubName, position, points,
+        trophies: seasonTrophies,
+        reason: reasons.join("، ") || h.note,
+      };
+    }
+  }
+  const r = career.record;
+  return {
+    managerName: career.managerName,
+    completedSeasons,
+    completedAtYear: career.seasonYear,
+    trophies: [...trophyGroups.entries()]
+      .map(([title, seasons]) => ({ title, count: seasons.length, seasons }))
+      .sort((a, b) => b.count - a.count),
+    trophyCount: (career.trophies ?? []).length,
+    clubs: [...new Set((career.coachingHistory ?? []).map((h) => h.clubName))],
+    managerAwards: (career.awards ?? [])
+      .filter((a) => a.title.includes("مدرب"))
+      .slice(0, 10)
+      .map((a) => ({ title: a.title, seasonLabel: a.seasonLabel, clubName: a.clubName })),
+    record: { ...r },
+    winPct: r.played > 0 ? Math.round((r.won / r.played) * 100) : 0,
+    coins: career.coins,
+    license: career.license,
+    popularity: Math.round(career.popularity),
+    bestSeason: best,
+  };
+}
+
+/** Create/refresh the completion record once 30 seasons are evaluated.
+ *  Returns true only when a new celebration should be shown. */
+export function ensureCareerCompletion(career: CareerState): boolean {
+  if ((career.completedSeasons ?? 0) < CAREER_COMPLETION_SEASONS) return false;
+  if (career.completion
+    && career.completion.completedSeasons >= CAREER_COMPLETION_SEASONS
+    && career.completion.celebrated) return false;
+  const previousRank = career.completion?.globalRank ?? null;
+  career.completion = {
+    completedSeasons: career.completedSeasons,
+    completedAtYear: career.seasonYear,
+    globalRank: previousRank,
+    celebrated: false,
+    summary: buildCareerCompletionSummary(career, career.completedSeasons),
+  };
+  return true;
 }
 
 // ------------------------------------------------------- player upgrades
@@ -2144,12 +2272,12 @@ function processWorldTransition(
     const contract = contractOf(career, entry.key, entry.base, club);
     if (contract.expiresYear > oldYear) continue;
     const age = player.age ?? 27;
-    let renewChance = 0.94 + (player.rating - club.tier) * 0.01;
+    let renewChance = 0.965 + (player.rating - club.tier) * 0.008;
     if (age >= 34) renewChance -= 0.28;
     else if (age >= 32) renewChance -= 0.12;
     if (player.rating < club.tier - 6) renewChance -= 0.12;
     if (age <= 23) renewChance += 0.04;
-    renewChance = Math.max(0.5, Math.min(0.985, renewChance));
+    renewChance = Math.max(0.62, Math.min(0.99, renewChance));
     // Past the retirement window nobody gets a new deal, so a veteran
     // who dodged retirement cannot be renewed into his fifties.
     if (age > (player.pos === "GK" ? 43 : 41)) renewChance = 0;
@@ -2161,7 +2289,7 @@ function processWorldTransition(
         // pennies and renewed at +10% forever never reaches a real
         // wage, so whole wage bills collapsed to a sixth of their
         // starting size within 25 seasons (25-season test).
-        wageM: round2(Math.max(contract.wageM * 1.1, baseWageM(player, club) * 0.92)),
+        wageM: round2(Math.max(contract.wageM * 1.1, baseWageM(player, club))),
         duration: 3, role: contract.role,
       }, "renewal", contract.expiresYear);
       continue;
@@ -2169,7 +2297,7 @@ function processWorldTransition(
     if (ownerId !== myClubId && Math.random() < renewChance) {
       const duration = age >= 34 ? 1 : age >= 31 ? 2 : 3 + Math.floor(Math.random() * 3);
       setPlayerContract(career, entry.key, club, {
-        wageM: round2(Math.max(contract.wageM * 1.08, baseWageM(player, club) * 0.92)),
+        wageM: round2(Math.max(contract.wageM * 1.08, baseWageM(player, club))),
         duration, role: contract.role,
       }, "renewal", contract.expiresYear);
       continue;
@@ -2201,14 +2329,14 @@ function processWorldTransition(
     })
     .filter((x): x is NonNullable<typeof x> => x !== null)
     .sort((a, b) => b.player.rating - a.player.rating)
-    .slice(0, 1600);
+    .slice(0, 2400);
   const candidateClubs = [...eff.byId.values()]
     .filter((c) => c.id !== myClubId)
     .sort((a, b) => (squadCount.get(a.id) ?? 99) - (squadCount.get(b.id) ?? 99));
   const signedFreeKeys = new Set<string>();
   let aiSignings = 0;
   for (const free of freePool) {
-    if (aiSignings >= 900 || freePool.length - aiSignings <= 15) break;
+    if (aiSignings >= 1400 || freePool.length - aiSignings <= 15) break;
     // Nobody signs a 46-year-old free agent: without an age cap the
     // long test fielded players aged 49-54 who had drifted unsigned
     // past their retirement age and then found a club.
@@ -2220,7 +2348,7 @@ function processWorldTransition(
     // the step down, and stayed free forever while squads shrank.
     const candidates: Club[] = [];
     for (const c of candidateClubs) {
-      if ((squadCount.get(c.id) ?? 99) >= 28) continue;
+      if ((squadCount.get(c.id) ?? 99) >= 30) continue;
       if (!buyerTargetsPlayer(c, free.player, free.origClub)) continue;
       if (!playerAcceptsMove(free.player, free.origClub, c).accept) continue;
       candidates.push(c);
@@ -2260,10 +2388,10 @@ function processWorldTransition(
   for (const free of freePool) {
     if (signedFreeKeys.has(free.key)) continue;
     const age = free.player.age ?? 27;
-    const leaveChance = age >= 34 ? 0.85
-      : age >= 31 ? 0.65
-      : free.player.rating < 58 ? 0.6
-      : 0.25;
+    const leaveChance = age >= 34 ? 0.8
+      : age >= 31 ? 0.5
+      : free.player.rating < 58 ? 0.45
+      : 0.12;
     if (Math.random() < leaveChance) {
       career.ownerOf[free.key] = RETIRED_OWNER;
       free.entry.ownerId = RETIRED_OWNER;
@@ -2284,48 +2412,55 @@ function processWorldTransition(
     }
   }
 
-  // 6) Academies top thin squads back up with a new generation. The
-  //    old cap (240/summer, non-manager leagues only below 16 players)
-  //    replaced barely a third of retirements, so the world shrank
-  //    every season (balance test). Inflow now roughly matches outflow:
-  //    squads are topped to 20 (23 in the manager's league), capped at
-  //    1300 a summer so stored youth tuples stay a bounded part of the
-  //    save. Clubs short of goalkeepers get a keeper prospect first —
-  //    academies never produced one before, so clubs ran out of GKs.
+  // 6) Academies top thin squads back up with a new generation.
+  // Long-run balance (30-season test): outflow is roughly 1,300-1,600
+  // players a summer (retirements + unwanted free agents), so the old
+  // 1,300 cap with 22/23 targets let squads sink to ~20.5 and league
+  // quality/wages decay. Inflow is now capped at 2,100, squads are
+  // topped to 24 (25 in the manager's league), and the thinnest /
+  // keeper-short squads worldwide are served first instead of the
+  // manager's whole league eating the cap. Stored youth stay bounded
+  // because retired/free-drifted youth records are pruned below.
   career.youth = career.youth.filter(
     (y) => career.ownerOf[y.key] !== RETIRED_OWNER,
   );
   const myLeagueId = myClubId ? eff.byId.get(myClubId)?.leagueId : null;
   const gkCount = new Map<string, number>();
+  const namesAtClub = new Map<string, Set<string>>();
   for (const entry of entries) {
-    if (entry.base.pos === "GK"
-      && entry.ownerId !== FREE_OWNER && entry.ownerId !== RETIRED_OWNER) {
+    if (entry.ownerId === FREE_OWNER || entry.ownerId === RETIRED_OWNER) continue;
+    const names = namesAtClub.get(entry.ownerId) ?? new Set<string>();
+    names.add(entry.base.name);
+    namesAtClub.set(entry.ownerId, names);
+    if (entry.base.pos === "GK") {
       gkCount.set(entry.ownerId, (gkCount.get(entry.ownerId) ?? 0) + 1);
     }
   }
   const academyClubs = [...eff.byId.values()].sort((a, b) => {
-    const aMine = a.id === myClubId ? 0
-      : myLeagueId !== null && a.leagueId === myLeagueId ? 1 : 2;
-    const bMine = b.id === myClubId ? 0
-      : myLeagueId !== null && b.leagueId === myLeagueId ? 1 : 2;
-    return aMine - bMine
+    const aMine = a.id === myClubId ? 0 : 1;
+    const bMine = b.id === myClubId ? 0 : 1;
+    const aGkShort = (gkCount.get(a.id) ?? 0) < 2 ? 0 : 1;
+    const bGkShort = (gkCount.get(b.id) ?? 0) < 2 ? 0 : 1;
+    return aMine - bMine || aGkShort - bGkShort
       || (squadCount.get(a.id) ?? 99) - (squadCount.get(b.id) ?? 99);
   });
   let youthAdded = 0;
   for (const club of academyClubs) {
-    if (youthAdded >= 1300) break;
+    if (youthAdded >= 2100) break;
     let count = squadCount.get(club.id) ?? club.players.length;
     let added = 0;
     const inMyLeague = myLeagueId !== null && club.leagueId === myLeagueId;
-    const target = inMyLeague ? 23 : 22;
-    while (added < 8 && youthAdded < 1300
+    const target = inMyLeague ? 25 : 24;
+    while (added < 10 && youthAdded < 2100
       && (count < target || (gkCount.get(club.id) ?? 0) < 2)) {
       const fac = facilitiesOf(career, club);
       const needGk = (gkCount.get(club.id) ?? 0) < 2;
       const prospect = academyProspect(
         club, fac.academy, newYear, needGk ? "GK" : undefined,
+        namesAtClub.get(club.id),
       );
       career.youth.push(prospect);
+      namesAtClub.get(club.id)?.add(prospect.player.name);
       setPlayerContract(career, prospect.key, club, {
         wageM: baseWageM(prospect.player, club), duration: 3, role: "prospect",
       }, "signing");
@@ -2344,8 +2479,9 @@ function processWorldTransition(
     if (clubId === myClubId) continue;
     const club = clubById(clubId);
     if (!club) continue;
-    career.budgets[clubId] = Math.max(
-      career.budgets[clubId] as number, initialBudget(club) * 0.5,
+    career.budgets[clubId] = Math.min(
+      initialBudget(club) * 3,
+      Math.max(career.budgets[clubId] as number, initialBudget(club) * 0.5),
     );
   }
   if (myClubId) {
@@ -2366,15 +2502,25 @@ function processWorldTransition(
       // seasons of unspent money, so a long career's budget stays a
       // real constraint instead of ballooning past 8x its starting
       // size by season 25 (25-season test).
-      const hoardFactor = budgetOf(career, myClub) > initialBudget(myClub) * 4
-        ? 0.3 : budgetOf(career, myClub) > initialBudget(myClub) * 2 ? 0.6 : 1;
-      const kitty = initialBudget(myClub) * 0.22
+      // Smooth hoard taper + operating levy on idle cash: unspent
+      // budgets used to grow ~4x in 15 seasons (30-season test) even
+      // with the old step taper, because the kitty was always positive.
+      // Now the kitty fades to zero near 2x the starting budget and
+      // cash above 1.2x is partly absorbed by club running costs, so a
+      // no-spend budget settles around 1.5-1.8x instead of ballooning,
+      // while a manager who actually spends keeps getting topped up.
+      const startBudget = initialBudget(myClub);
+      const currentBudget = budgetOf(career, myClub);
+      const hoardFactor = Math.max(0, Math.min(1,
+        1 - currentBudget / (startBudget * 2)));
+      const kitty = startBudget * 0.22
         * (0.7 + metRatio * 0.6 + positionBonus) * personalityFactor
         * hoardFactor;
+      const operatingLevy = Math.max(0, currentBudget - startBudget * 1.2) * 0.12;
       const injection = Math.round((wages + kitty) * 10) / 10;
-      career.budgets[myClubId] = round2(
-        budgetOf(career, myClub) + injection - wages,
-      );
+      career.budgets[myClubId] = round2(Math.max(0,
+        currentBudget + injection - wages - operatingLevy,
+      ));
       const board = ensureBoard(career, myClub);
       board.mood = Math.max(-60, Math.min(70,
         board.mood * 0.5 + (sameClub ? (metRatio - 0.5) * 40 : 5)));
@@ -2510,6 +2656,35 @@ export function pruneCareerData(career: CareerState): void {
         && career.ownerOf[key] !== RETIRED_OWNER,
     ),
   );
+  // Goalkeeper cover: a couple of bundled squads start with one keeper
+  // (and long careers can thin out), so guarantee a generated second
+  // keeper on load/transition instead of deleting or inventing real
+  // players. Bloated 44-49-man squads are left untouched; academy
+  // targets simply add nobody until they thin naturally.
+  {
+    const gkAt = new Map<string, number>();
+    const namesAt = new Map<string, Set<string>>();
+    for (const entry of allPlayerEntries(career)) {
+      if (entry.ownerId === FREE_OWNER || entry.ownerId === RETIRED_OWNER) continue;
+      const names = namesAt.get(entry.ownerId) ?? new Set<string>();
+      names.add(entry.base.name);
+      namesAt.set(entry.ownerId, names);
+      if (entry.base.pos === "GK") {
+        gkAt.set(entry.ownerId, (gkAt.get(entry.ownerId) ?? 0) + 1);
+      }
+    }
+    for (const club of ALL_CLUBS) {
+      if ((gkAt.get(club.id) ?? 0) >= 2) continue;
+      const prospect = academyProspect(
+        club, facilitiesOf(career, club).academy, career.seasonYear, "GK",
+        namesAt.get(club.id),
+      );
+      career.youth.push(prospect);
+      setPlayerContract(career, prospect.key, club, {
+        wageM: baseWageM(prospect.player, club), duration: 3, role: "prospect",
+      }, "signing");
+    }
+  }
   // Fitness: fully-rested and retired players need no record.
   career.fitness = Object.fromEntries(
     Object.entries(career.fitness ?? {}).filter(
@@ -2825,14 +3000,16 @@ export function desiredRole(player: Player, club: Club): SquadRole {
 /** A realistic season wage (millions of club currency) for this player. */
 export function baseWageM(player: Player, club: Club): number {
   const age = player.age ?? 26;
-  const ageFactor = age <= 21 ? 0.55 : age <= 24 ? 0.8
-    : age <= 30 ? 1 : age <= 33 ? 0.85 : 0.6;
+  const ageFactor = age <= 21 ? 0.75 : age <= 24 ? 0.9
+    : age <= 30 ? 1 : age <= 33 ? 0.9 : 0.75;
   const starFactor = player.rating >= club.tier + 5 ? 1.35
     : player.rating >= club.tier + 2 ? 1.15 : 1;
-  // 0.15 of market value: at 0.09 a whole Premier League wage bill was
-  // ~10% of the transfer budget and wages never constrained anything
-  // (balance test). Stars are capped by the starFactor/age curve.
-  const wage = marketValue(player, club) * 0.15 * ageFactor * starFactor;
+  // Wage value is rating-based with age normalised: marketValue already
+  // discounts age hard for transfers, and applying a second age curve
+  // here collapsed median wage bills to half within 15 seasons as the
+  // original squads aged out (30-season test).
+  const wageValue = marketValue({ ...player, age: 26 }, club);
+  const wage = wageValue * 0.17 * ageFactor * starFactor;
   return round2(Math.max(economyOf(club).incomeBase * 0.015, wage));
 }
 
@@ -3193,7 +3370,7 @@ export function developmentDelta(
   if (seasonsElapsed <= 0) return 0;
   const age = baseAge ?? 27;
   const peak = pos === "GK" ? 31 : 28;
-  const potential = 2.5 + hash01(`pot|${key}`) * 5;
+  const potential = 3 + hash01(`pot|${key}`) * 5.5;
   const curve = (a: number) => a <= peak
     ? -potential * Math.pow((peak - a) / 12, 1.25)
     : -(pos === "GK" ? 0.12 : 0.22) * Math.pow(a - peak, 1.35);
@@ -3280,6 +3457,7 @@ export function effectivePlayer(
   };
   return {
     ...base,
+    playerKey: key,
     age: effAge,
     ageEstimated: base.age === null,
     rating: Math.max(40, Math.min(cap, Math.round(base.rating + total))),
@@ -3372,8 +3550,28 @@ export function effectiveClubs(
     const club = byId.get(entry.ownerId);
     if (!club) continue; // free agent or retired
     club.players.push(effectivePlayer(career, entry, club));
-    if (!keyOf.has(`${entry.ownerId}|${entry.base.name}`)) {
-      keyOf.set(`${entry.ownerId}|${entry.base.name}`, entry.key);
+  }
+  // Same display name twice in one squad (academy generations /
+  // transfers): lineups and stats are name-keyed in places, so the
+  // second man used to be unpickable and merged into the first man's
+  // stats. Disambiguate deterministically by stable playerKey; the
+  // first man keeps the plain name so existing lineups/saves still match.
+  for (const club of byId.values()) {
+    const byName = new Map<string, Player[]>();
+    for (const player of club.players) {
+      const list = byName.get(player.name) ?? [];
+      list.push(player);
+      byName.set(player.name, list);
+    }
+    for (const [name, list] of byName) {
+      if (list.length < 2) continue;
+      list.sort((a, b) => (a.playerKey ?? "").localeCompare(b.playerKey ?? ""));
+      list.forEach((player, i) => {
+        if (i > 0) player.name = `${name} (${i + 1})`;
+      });
+    }
+    for (const player of club.players) {
+      if (player.playerKey) keyOf.set(`${club.id}|${player.name}`, player.playerKey);
     }
   }
   const result = { byId, keyOf };
@@ -3413,7 +3611,7 @@ export function expiringPlayers(club: Club, seasonYear: number): Player[] {
 /** A promising academy youngster for the new season. */
 export function academyProspect(
   club: Club, academyLevel: number, year: number,
-  forcePos?: Player["pos"],
+  forcePos?: Player["pos"], avoidNames?: Set<string>,
 ): { key: string; clubId: string; player: Player; createdYear: number } {
   // Wide name pools: lineups and season stats are keyed by player name
   // inside a club, so two same-named teenagers in one squad merge into
@@ -3427,7 +3625,12 @@ export function academyProspect(
     "ElSayed", "Mansour", "Farouk", "Aziz", "Rashad", "Soliman", "Hamdy", "Fathy", "Gaber", "Lotfy",
     "Jones", "Williams", "Evans", "Thomas", "Roberts", "Walker", "Wright", "Thompson", "White", "Hughes",
     "Edwards", "Green", "Hall", "Wood", "Harris", "Martin"];
-  const name = `${first[Math.floor(Math.random() * first.length)]} ${last[Math.floor(Math.random() * last.length)]}`;
+  let name = `${first[Math.floor(Math.random() * first.length)]} ${last[Math.floor(Math.random() * last.length)]}`;
+  // Never generate a name already in the squad (stats/lineups merge).
+  for (let tries = 0; tries < 24
+    && avoidNames?.has(`${name} ${String(year).slice(2)}`); tries += 1) {
+    name = `${first[Math.floor(Math.random() * first.length)]} ${last[Math.floor(Math.random() * last.length)]}`;
+  }
   // ~1 in 8 prospects is a goalkeeper (forced when the club is short);
   // academies produced none before, so clubs slowly ran out of keepers.
   const pos = forcePos
@@ -3448,9 +3651,12 @@ export function academyProspect(
   // world's elite alive across generations: capped at 79 with no tail,
   // players rated 85+ fell from 27 to 8 within 25 seasons and no new
   // stars ever replaced the originals (25-season test).
-  const wonderkid = Math.random() < 0.015 ? 5 : 0;
-  const rating = Math.max(46, Math.min(82, Math.round(
-    club.tier - 13 + academyLevel * 2.5 + Math.random() * 6 + wonderkid,
+  const wonderkid = Math.random() < 0.02 ? 5 : 0;
+  // +3 vs the old curve: academy generations peaked ~3-5 points below
+  // the squads they replaced, so league quality decayed every decade
+  // (30-season test). Prospects still start below club tier.
+  const rating = Math.max(46, Math.min(86, Math.round(
+    club.tier - 9 + academyLevel * 2.5 + Math.random() * 6 + wonderkid,
   )));
   const attr = (base: number) => Math.max(35, Math.min(92, Math.round(base + (Math.random() - 0.5) * 14)));
   const player: Player = {

@@ -49,6 +49,7 @@ export interface MatchEvent {
     | "red" | "sub" | "injury" | "corner" | "freekick" | "info" | "whistle" | "filler";
   text: string;
   player?: string;
+  playerKey?: string;
   /** Set when the event is a fixed-taker set piece. */
   setPiece?: SetPieceKind;
 }
@@ -73,7 +74,7 @@ export interface TeamState {
   bench: string[];
   subsUsed: number;
   goals: number;
-  scorers: { name: string; minute: number; penalty: boolean }[];
+  scorers: { name: string; playerKey?: string; minute: number; penalty: boolean }[];
   stats: TeamStats;
   sentOff: string[];
   booked: string[];
@@ -398,7 +399,7 @@ function weightedPlayer(
   let total = 0;
   const scored = entries.map(({ p, base, eff }) => {
     const quality = attrScore ? attrScore(p) * fitnessFactor(p) : eff;
-    const w = base * Math.max(0.2, (quality - 50) / 30);
+    const w = base * Math.max(0.2, Math.pow(Math.max(0.05, (quality - 50) / 30), 0.7));
     total += w;
     return { p, w };
   });
@@ -426,8 +427,10 @@ function chanceProbability(state: MatchState, side: Side): number {
   // and up to 4.0 once talent concentrated, with champions on 100+
   // points. A slightly lower base rate and a softer mismatch curve
   // keep dominant teams dominant without weekly blowouts.
-  let p = 0.076 * state.competition.intensity;
-  p *= Math.exp((attack - defense) / 23);
+  let p = 0.080 * state.competition.intensity;
+  // Softer mismatch curve (was /23): dominant champions were taking
+  // 93-101 points with weekly 6+ goal blowouts in the 6-season test.
+  p *= Math.exp((attack - defense) / 36);
   p *= 1 + 0.10 * me.tactics.mentality; // own mentality
   p *= 1 + 0.06 * opp.tactics.mentality; // space behind an attacking opponent
   p *= [0.88, 1, 1.15][me.tactics.tempo] as number;
@@ -451,6 +454,10 @@ function chanceProbability(state: MatchState, side: Side): number {
   const diff = me.goals - opp.goals;
   if (state.minute > 60 && diff < 0) p *= 1.12;
   if (state.minute > 75 && diff > 0) p *= 0.9;
+  // Game-state damping: a side already 2+ up eases off and the trailing
+  // side pushes, which trims blowouts without flattening quality gaps.
+  if (diff >= 2) p *= 0.84;
+  else if (diff <= -2) p *= 1.07;
   // The opponent never rolls over: chasing the game late against the
   // manager they throw everything forward, and protecting a lead
   // against him they defend their box with real discipline.
@@ -514,8 +521,8 @@ function resolveChance(state: MatchState, side: Side, out: MatchEvent[]) {
     // half his team's goals and top scorers hit 50+ a season; even at
     // 40 the 25-season test produced 46-63-goal top scorers in
     // mismatched leagues, so the front three share a little more.
-    ST: 34, RW: 28, LW: 28, CAM: 24, RM: 16, LM: 16, RCM: 10, LCM: 10,
-    CM: 8, CDM: 4, RWB: 6, LWB: 6, RB: 3, LB: 3, CB: 5, RCB: 4, LCB: 4,
+    ST: 24, RW: 24, LW: 24, CAM: 27, RM: 18, LM: 18, RCM: 13, LCM: 13,
+    CM: 11, CDM: 6, RWB: 7, LWB: 7, RB: 4, LB: 4, CB: 6, RCB: 5, LCB: 5,
   }, (p) => p.attrs.finishing * 0.6 + p.attrs.positioning * 0.4);
   if (!shooter) return;
   const dm = displayMinute(state);
@@ -563,7 +570,7 @@ function resolveChance(state: MatchState, side: Side, out: MatchEvent[]) {
   const shotScore = (shooter.attrs.finishing * 0.6 + shooter.attrs.shooting * 0.4)
     * fitnessFactor(shooter);
   const conversion = clamp(
-    0.09 + quality * 0.38 + (shotScore - 74) * 0.004 - (gkScore - 74) * 0.0028,
+    0.09 + quality * 0.38 + (shotScore - 74) * 0.0032 - (gkScore - 74) * 0.0024,
     0.04, 0.55,
   );
   const roll = rnd();
@@ -604,7 +611,7 @@ function scoreGoal(
   const opp = side === "home" ? state.away : state.home;
   me.goals += 1;
   me.stats.onTarget += 1;
-  me.scorers.push({ name: shooter.name, minute: state.minute, penalty });
+  me.scorers.push({ name: shooter.name, playerKey: shooter.playerKey, minute: state.minute, penalty });
   bumpRating(me, shooter.name, 1.1);
   let assistText = "";
   if (opts?.assist && opts.assist.name !== shooter.name) {
@@ -626,7 +633,7 @@ function scoreGoal(
   out.push(push(state, {
     minute: state.minute, displayMinute: displayMinute(state), side, type: "goal",
     text: `${fill(pick(GOAL_LINES), shooter.name, me.club.nameAr)}${penalty ? " من ركلة جزاء." : ""}${opts?.detail ?? ""}${assistText} النتيجة الآن: ${state.home.club.nameAr} ${state.home.goals} - ${state.away.goals} ${state.away.club.nameAr}.`,
-    player: shooter.name, setPiece: opts?.setPiece,
+    player: shooter.name, playerKey: shooter.playerKey, setPiece: opts?.setPiece,
   }));
 }
 
@@ -792,7 +799,7 @@ function maybeFoul(state: MatchState, out: MatchEvent[]) {
       out.push(push(state, {
         minute: state.minute, displayMinute: dm, side, type: "card",
         text: `بطاقة صفراء لـ${fouler.name} بعد تدخل قوي في وسط الملعب.`,
-        player: fouler.name,
+        player: fouler.name, playerKey: fouler.playerKey,
       }));
     }
   } else if (rnd() < 0.003) {
@@ -815,7 +822,7 @@ function sendOff(state: MatchState, side: Side, player: Player, out: MatchEvent[
   }
   out.push(push(state, {
     minute: state.minute, displayMinute: displayMinute(state), side, type: "red",
-    text, player: player.name,
+    text, player: player.name, playerKey: player.playerKey,
   }));
 }
 
@@ -843,7 +850,7 @@ function maybeInjury(state: MatchState, out: MatchEvent[]) {
   out.push(push(state, {
     minute: state.minute, displayMinute: dm, side, type: "injury",
     text: `إصابة لـ${hurt.name}.. الطاقم الطبي يدخل الملعب واللاعب لا يستطيع الإكمال.`,
-    player: hurt.name,
+    player: hurt.name, playerKey: hurt.playerKey,
   }));
   const hurtSlot = slotOf(me, hurt.name);
   const replacement = bestBenchFor(me, hurtSlot?.code ?? "CM");

@@ -36,6 +36,8 @@ export type ClubResolver = (id: string) => Club | null;
 
 export interface FixtureScorer {
   name: string;
+  /** Stable player identity when known; old saves may not carry it. */
+  playerKey?: string;
   clubId: string;
   minute: number;
   penalty: boolean;
@@ -53,6 +55,7 @@ export interface SeasonFixture {
 
 export interface PlayerSeasonStat {
   name: string;
+  playerKey?: string;
   clubId: string;
   goals: number;
   yellows: number;
@@ -77,7 +80,7 @@ export interface SeasonState {
   currentRound: number;
   totalRounds: number;
   fixtures: SeasonFixture[];
-  stats: Record<string, PlayerSeasonStat>; // `${clubId}|${name}`
+  stats: Record<string, PlayerSeasonStat>; // `${clubId}|${playerKey ?? name}` (old saves: name)
   /** clubId -> player name -> why they miss the upcoming round(s). */
   unavailable: Record<string, Record<string, Unavailable>>;
   /** Split-league structure (MLS conferences, Argentina/DR Congo zones). */
@@ -89,6 +92,7 @@ export interface SeasonState {
 export interface DisciplineEvent {
   clubId: string;
   player: string;
+  playerKey?: string;
   kind: "yellow" | "red" | "injury";
   secondYellow?: boolean;
 }
@@ -193,10 +197,27 @@ export function createSeason(
     if (zoneIds.length === 2) {
       const fixtures: SeasonFixture[] = [];
       let zoneRounds = 0;
-      for (const zone of zoneIds) {
-        const rr = roundRobin(byZone.get(zone) ?? [], 2);
+      const zoneRrs = zoneIds.map((zone) => ({
+        zone, rr: roundRobin(byZone.get(zone) ?? [], 2),
+      }));
+      zoneRounds = Math.max(...zoneRrs.map((z) => z.rr.rounds), 0);
+      for (const { zone, rr } of zoneRrs) {
         fixtures.push(...rr.fixtures);
-        zoneRounds = Math.max(zoneRounds, rr.rounds);
+        // Unequal zones (DR Congo 16+14): the smaller zone plays extra
+        // rounds from a third leg so every club finishes on the same
+        // number of matches and the overall table/relegation compare
+        // like with like. Extra fixtures sit in the final rounds,
+        // alongside the larger zone's closing rounds.
+        const missing = zoneRounds - rr.rounds;
+        if (missing > 0) {
+          const third = roundRobin(byZone.get(zone) ?? [], 3);
+          const extra = third.fixtures.filter(
+            (f) => f.round > rr.rounds && f.round <= rr.rounds + missing,
+          );
+          for (const f of extra) {
+            fixtures.push({ ...f, round: zoneRounds - missing + (f.round - rr.rounds) });
+          }
+        }
       }
       // Cross-zone rounds (MLS inter-conference games, Argentina's
       // interzonal clásicos): everyone plays once per round.
@@ -230,7 +251,7 @@ export function createSeason(
     }
   }
 
-  const legs = info.format === "single" ? 1 : config.legs;
+  const legs = info.format === "single" ? 1 : info.legs ?? config.legs;
   const rr = roundRobin(memberIds, legs);
   rr.fixtures.sort((a, b) => a.round - b.round);
   return {
@@ -390,14 +411,14 @@ export function resultFromMatch(match: MatchState): FixtureResult {
     if (ev.side === "none" || !ev.player) continue;
     const clubId = ev.side === "home" ? match.home.club.id : match.away.club.id;
     if (ev.type === "card") {
-      discipline.push({ clubId, player: ev.player, kind: "yellow" });
+      discipline.push({ clubId, player: ev.player, playerKey: ev.playerKey, kind: "yellow" });
     } else if (ev.type === "red") {
       discipline.push({
-        clubId, player: ev.player, kind: "red",
+        clubId, player: ev.player, playerKey: ev.playerKey, kind: "red",
         secondYellow: ev.text.includes("ثانية"),
       });
     } else if (ev.type === "injury") {
-      discipline.push({ clubId, player: ev.player, kind: "injury" });
+      discipline.push({ clubId, player: ev.player, playerKey: ev.playerKey, kind: "injury" });
     }
   }
   return {
@@ -498,13 +519,29 @@ export function quickSimFixture(
   return resultFromMatch(match);
 }
 
-function statFor(season: SeasonState, clubId: string, name: string): PlayerSeasonStat {
-  const key = `${clubId}|${name}`;
+function statFor(
+  season: SeasonState, clubId: string, name: string, playerKey?: string,
+): PlayerSeasonStat {
+  const key = `${clubId}|${playerKey ?? name}`;
   let stat = season.stats[key];
+  if (!stat && playerKey) {
+    // Migrate a pre-identity save entry (keyed by display name) onto the
+    // stable key instead of splitting one player's season in two.
+    const legacyKey = `${clubId}|${name}`;
+    const legacy = season.stats[legacyKey];
+    if (legacy && !legacy.playerKey) {
+      legacy.playerKey = playerKey;
+      season.stats[key] = legacy;
+      delete season.stats[legacyKey];
+      stat = legacy;
+    }
+  }
   if (!stat) {
-    stat = { name, clubId, goals: 0, yellows: 0, reds: 0, yellowStreak: 0 };
+    stat = { name, playerKey, clubId, goals: 0, yellows: 0, reds: 0, yellowStreak: 0 };
     season.stats[key] = stat;
   }
+  stat.name = name;
+  if (playerKey) stat.playerKey = playerKey;
   return stat;
 }
 
@@ -546,7 +583,7 @@ export function applyRound(
     fixture.awayGoals = result.awayGoals;
     fixture.scorers = result.scorers;
     for (const scorer of result.scorers) {
-      statFor(season, scorer.clubId, scorer.name).goals += 1;
+      statFor(season, scorer.clubId, scorer.name, scorer.playerKey).goals += 1;
     }
     discipline.push(...result.discipline);
   }
@@ -572,7 +609,7 @@ export function applyRound(
     season.unavailable[clubId] = byPlayer;
   };
   for (const ev of discipline) {
-    const stat = statFor(season, ev.clubId, ev.player);
+    const stat = statFor(season, ev.clubId, ev.player, ev.playerKey);
     if (ev.kind === "yellow") {
       stat.yellows += 1;
       stat.yellowStreak += 1;
@@ -710,19 +747,39 @@ export function simulatedTable(
       ring = [ring[0] as string | null, ring[n - 1] as string | null, ...ring.slice(1, n - 1)];
     }
     if (legs < 2) return firstLeg;
-    return [...firstLeg, ...[...firstLeg].reverse().map(
-      (round) => round.map((f) => ({ homeId: f.awayId, awayId: f.homeId })),
-    )];
+    const all = [...firstLeg];
+    for (let leg = 1; leg < legs; leg += 1) {
+      const legRounds = [...firstLeg].reverse().map((round) => round.map(
+        (f) => leg % 2 === 1
+          ? { homeId: f.awayId, awayId: f.homeId }
+          : { homeId: f.homeId, awayId: f.awayId },
+      ));
+      all.push(...legRounds);
+    }
+    return all;
   };
   let allRounds: Fx[][];
   if (info.format === "zones") {
     const zoneIds = [...new Set(clubs.map((c) => c.zone ?? "a"))].sort();
-    const perZone = zoneIds.map((z) =>
-      rrRounds(clubs.filter((c) => (c.zone ?? "a") === z).map((c) => c.id), 2));
-    const zoneRounds = Math.max(...perZone.map((r) => r.length), 0);
+    const perZone = zoneIds.map((z) => {
+      const ids = clubs.filter((c) => (c.zone ?? "a") === z).map((c) => c.id);
+      return { ids, rounds: rrRounds(ids, 2) };
+    });
+    const zoneRounds = Math.max(...perZone.map((z) => z.rounds.length), 0);
+    // Same unequal-zone equalisation as createSeason (DR Congo 16+14):
+    // smaller zone adds third-leg rounds at the end so played counts match.
+    for (const z of perZone) {
+      const missing = zoneRounds - z.rounds.length;
+      if (missing > 0) {
+        const third = rrRounds(z.ids, 3);
+        const extra = third.slice(z.rounds.length, z.rounds.length + missing);
+        while (z.rounds.length < zoneRounds - missing) z.rounds.push([]);
+        z.rounds.push(...extra);
+      }
+    }
     allRounds = [];
     for (let r = 0; r < zoneRounds; r += 1) {
-      allRounds.push(perZone.flatMap((rounds) => rounds[r] ?? []));
+      allRounds.push(perZone.flatMap((z) => z.rounds[r] ?? []));
     }
     const [za, zb] = zoneIds as [string, string];
     const aIds = clubs.filter((c) => (c.zone ?? "a") === za).map((c) => c.id);
@@ -739,7 +796,7 @@ export function simulatedTable(
       allRounds.push(round);
     }
   } else {
-    allRounds = rrRounds(clubs.map((c) => c.id), info.format === "single" ? 1 : 2);
+    allRounds = rrRounds(clubs.map((c) => c.id), info.format === "single" ? 1 : info.legs ?? 2);
   }
   const played = Math.max(0, Math.min(roundsPlayed, allRounds.length));
   for (let r = 0; r < played; r += 1) {
@@ -750,7 +807,7 @@ export function simulatedTable(
       const awayRow = rows.get(f.awayId);
       if (!home || !away || !homeRow || !awayRow) continue;
       const rand = mulberry32(hashSeed(`${seedKey}|${r + 1}|${f.homeId}|${f.awayId}`));
-      const diff = (home.tier - away.tier) * 0.085;
+      const diff = (home.tier - away.tier) * 0.065;
       const hg = goals(rand, Math.max(0.25, 1.5 + diff));
       const ag = goals(rand, Math.max(0.2, 1.12 - diff));
       homeRow.played += 1;

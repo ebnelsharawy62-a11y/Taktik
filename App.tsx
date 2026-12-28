@@ -19,6 +19,7 @@ import {
   type MatchEvent, type MatchState, type Side
 } from "./engine";
 import { LivePitch } from "./LivePitch";
+import { CareerCompletionModal } from "./completion";
 import {
   applyRound, createSeason, leagueTable, myFixture, myPosition,
   resultFromMatch, roundFixtures, sanitizeLineup, seasonFinished,
@@ -42,7 +43,8 @@ import {
   fmtMoney, freeAgentPlayers, initialBudget, initialFacilities,
   licenseByLevel, makeBoardPromise, marketValue, maybeAiFreeSigning,
   maybeAiTransfer, movePlayer,
-  deserializeCareer, expireManagerOffers, leagueRounds, managerAttractiveness,
+  deserializeCareer, ensureCareerCompletion, estimateCompletedSeasons,
+  expireManagerOffers, leagueRounds, managerAttractiveness,
   managerWindowKey, matchdayIncome, maybeManagerOffer, negotiateManagerOffer,
   normalizeContractTerms, pendingManagerOffers,
   objectiveMet, playerAcceptsMove, playerDemand, playerUpgradeCost,
@@ -180,6 +182,9 @@ export function App() {
   const [managerOfferId, setManagerOfferId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [celebration, setCelebration] = useState<Celebration | null>(null);
+  const [showCompletion, setShowCompletion] = useState(false);
+  const [completionRankPending, setCompletionRankPending] = useState(false);
+  const completionClaimRef = useRef(false);
   const [ballonSplash, setBallonSplash] = useState<SeasonAwardsSnapshot | null>(null);
   const cupMatchRef = useRef<string | null>(null);
   const seasonMatchRef = useRef(false);
@@ -573,6 +578,10 @@ export function App() {
           restoredCareer.currentRound = parsed.currentRound ?? 1;
           restoredCareer.lastMonthlyAwardKey = parsed.lastMonthlyAwardKey ?? null;
           restoredCareer.lastSeasonPerformance = parsed.lastSeasonPerformance ?? null;
+          restoredCareer.completedSeasons = parsed.completedSeasons
+            ?? estimateCompletedSeasons(restoredCareer);
+          restoredCareer.completion = parsed.completion ?? null;
+          ensureCareerCompletion(restoredCareer);
           restoredCareer.youth = (parsed.youth ?? []).map((y) => ({
             ...y, createdYear: y.createdYear ?? restoredCareer.seasonYear,
           }));
@@ -1545,6 +1554,43 @@ export function App() {
     });
   }
 
+  // 30-season completion: open once, claim the global number once.
+  useEffect(() => {
+    const completion = career.completion;
+    if (!completion) return;
+    if (!completion.celebrated) setShowCompletion(true);
+    if (completion.globalRank || completionClaimRef.current
+      || (completion.celebrated && !showCompletion)) return;
+    completionClaimRef.current = true;
+    setCompletionRankPending(true);
+    void (async () => {
+      try {
+        if (canSaveRef.current) {
+          await api.saveCareer({
+            careerJson: serializeCareer(careerRef.current),
+          });
+        }
+        const claimed = await api.claimCareerCompletion({
+          completedSeasons: completion.completedSeasons,
+          summary: completion.summary,
+        });
+        const rank = claimed.rank
+          ?? (await api.getCareerCompletion()).rank;
+        if (rank) {
+          updateCareer((d) => {
+            if (d.completion) d.completion.globalRank = rank;
+          });
+        }
+      } catch {
+        // Completion SQL not installed yet / guest: celebration still works.
+      } finally {
+        setCompletionRankPending(false);
+        completionClaimRef.current = false;
+      }
+    })();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [career.completion?.completedSeasons, career.completion?.celebrated, showCompletion]);
+
   function deleteSeason() {
     setSeason(null);
     clearSeasonMutation.mutate();
@@ -1552,7 +1598,15 @@ export function App() {
 
   /** Wipe the whole career and start the game from zero. */
   function deleteCareer() {
-    persistCareer(defaultCareer());
+    const fresh = defaultCareer();
+    // Restarting wipes the career only: Google account, username and the
+    // historical 30-season completion number/summary stay attached.
+    if (careerRef.current.completion) {
+      fresh.completion = { ...careerRef.current.completion, celebrated: true };
+    }
+    fresh.managerName = careerRef.current.managerName;
+    setShowCompletion(false);
+    persistCareer(fresh);
     setSeason(null);
     clearSeasonMutation.mutate();
     clearHistoryMutation.mutate();
@@ -3838,6 +3892,7 @@ export function App() {
         seasonLabel: seasonLabel(d.seasonYear),
         note: `المركز ${position} · ${row.points} نقطة · حقق ${met.length}/${contract.objectives.length} مهام`,
       });
+      d.completedSeasons = (d.completedSeasons ?? 0) + 1;
       // ---- Season awards + board memory for next season's budget ----
       d.lastSeasonPerformance = {
         clubId: club.id, seasonYear: d.seasonYear,
@@ -4240,6 +4295,9 @@ export function App() {
         expireManagerOffers(d, null);
       }
     });
+    let completionCreated = false;
+    updateCareer((d) => { completionCreated = ensureCareerCompletion(d); });
+    if (completionCreated) setShowCompletion(true);
     if (titleCelebration) setCelebration(titleCelebration);
     if (notes.length > 0) showNotice(notes.join(" · "));
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -4897,6 +4955,7 @@ export function App() {
           onBuyConsumable={buyConsumable}
           onBuyCosmetic={buyCosmetic}
           onDeleteCareer={deleteCareer}
+          onShowCompletion={() => setShowCompletion(true)}
           account={account}
           onTutorial={() => setScreen("tutorial")}
           onSaveUsername={(username) =>
@@ -4970,6 +5029,20 @@ export function App() {
       )}
       {ballonSplash && (
         <BallonSplash awards={ballonSplash} onDismiss={() => setBallonSplash(null)} />
+      )}
+      {showCompletion && career.completion && (
+        <CareerCompletionModal
+          completion={career.completion}
+          rankPending={completionRankPending}
+          showNotice={showNotice}
+          onClose={() => {
+            setShowCompletion(false);
+            updateCareer((d) => {
+              if (d.completion) d.completion.celebrated = true;
+            });
+          }}
+          onRestart={deleteCareer}
+        />
       )}
       {celebration && (
         <CelebrationSplash
@@ -10057,6 +10130,7 @@ function ProfileScreen(props: {
   onBuyConsumable: (id: string) => void;
   onBuyCosmetic: (id: string) => void;
   onDeleteCareer: () => void;
+  onShowCompletion: () => void;
   account: AccountInfo | null;
   onTutorial: () => void;
   onSaveUsername: (username: string) => Promise<{
@@ -10176,6 +10250,15 @@ function ProfileScreen(props: {
               ? "أنت بتلعب كضيف دلوقتي، فتقدمك مش هيتحفظ. سجل دخولك بجوجل (Gmail) عشان تختار يوزرنيم فريد وبياناتك تتحفظ على حسابك وتكمل من أي جهاز."
               : "لسه ما سجلتش يوزرنيم. اقفل اللعبة وافتحها تاني وهيظهر لك التسجيل، أو كمّل لعب وبياناتك محفوظة على حسابك."}
           </p>
+        )}
+        {c.completion && (
+          <button type="button" onClick={props.onShowCompletion}
+            aria-label="افتح شهادة ختم 30 موسماً"
+            className="mt-3 w-full rounded-xl bg-[var(--gold)] py-2.5 font-extrabold text-black">
+            🏆 شهادة ختم 30 موسماً
+            {c.completion.globalRank
+              ? ` · المدرب رقم ${c.completion.globalRank} عالمياً` : ""}
+          </button>
         )}
         <button type="button" onClick={props.onTutorial}
           aria-label="افتح شرح اللعبة للاعب الجديد"

@@ -96,6 +96,9 @@ export interface Player {
   upgradeCap?: number;
   /** Paid coin upgrades bought for him so far (effectiveClubs). */
   upgrades?: number;
+  /** Stable identity attached by effectiveClubs; display names alone are
+   *  not unique when two same-named players share a squad. */
+  playerKey?: string;
 }
 
 export const ATTR_AR: { key: keyof PlayerAttrs; label: string }[] = [
@@ -144,6 +147,8 @@ export interface LeagueFormatInfo {
   playoffName?: string;
   /** Total league rounds when the plain formula does not apply. */
   rounds?: number;
+  /** Round-robin legs for a standard league (Korea plays three). */
+  legs?: number;
 }
 
 export const LEAGUE_FORMATS: Record<string, LeagueFormatInfo> = {
@@ -163,6 +168,10 @@ export const LEAGUE_FORMATS: Record<string, LeagueFormatInfo> = {
     playoffName: "دور البطولة الكونغولي",
   },
   sudan: { format: "single", rounds: 33 },
+  // K League 1: 12 clubs, triple round-robin = 33 rounds. Keeping the
+  // legs here (not only in season.ts) makes simulated tables for other
+  // leagues use the same 33-match format as a managed Korean season.
+  "south-korea": { format: "standard", legs: 3, rounds: 33 },
 };
 
 export function leagueFormatInfo(leagueId: string): LeagueFormatInfo {
