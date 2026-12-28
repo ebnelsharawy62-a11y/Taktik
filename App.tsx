@@ -43,7 +43,7 @@ import {
   fmtMoney, freeAgentPlayers, initialBudget, initialFacilities,
   licenseByLevel, makeBoardPromise, marketValue, maybeAiFreeSigning,
   maybeAiTransfer, movePlayer,
-  deserializeCareer, ensureCareerCompletion, estimateCompletedSeasons,
+  deserializeCareer, ensureCareerCompletion, estimateCompletedSeasons, isCareerCompleteLocked,
   expireManagerOffers, leagueRounds, managerAttractiveness,
   managerWindowKey, matchdayIncome, maybeManagerOffer, negotiateManagerOffer,
   normalizeContractTerms, pendingManagerOffers,
@@ -234,6 +234,11 @@ export function App() {
   const opponent = resolveClub(opponentId);
   const contractClub = career.contract ? resolveClub(career.contract.clubId) : null;
   const formation = formationById(formationId);
+  // Hard stop: a career with 30 completed seasons is finished. The
+  // completion screen is forced open and cannot be closed or bypassed;
+  // only sharing or starting a brand-new career is possible. A fresh
+  // career keeps the historical completion record without being locked.
+  const careerLocked = isCareerCompleteLocked(career);
 
   const saveSetupMutation = useMutation({
     mutationFn: async (setupJson: string) =>
@@ -464,6 +469,17 @@ export function App() {
     window.requestAnimationFrame(() => {
       window.setTimeout(fn, 30);
     });
+  }
+
+  /** Returns true (and forces the completion screen) when the active
+   *  career has already completed 30 seasons, blocking season 31. */
+  function blockIfCareerComplete(): boolean {
+    if (!isCareerCompleteLocked(careerRef.current)) return false;
+    updateCareer((d) => { ensureCareerCompletion(d); });
+    setShowCompletion(true);
+    setCelebration(null);
+    setBallonSplash(null);
+    return true;
   }
 
   const formationOwned = (f: Formation) =>
@@ -1051,6 +1067,7 @@ export function App() {
     aggregateFirstLeg?: { home: number; away: number } | null;
     compKind?: "cup" | "continental";
   }) {
+    if (blockIfCareerComplete()) return;
     const opp = overrides?.opponentClub ?? opponent;
     const matchVenue = overrides?.venue ?? venue;
     const myLineup = overrides?.lineup ?? lineup;
@@ -1312,6 +1329,7 @@ export function App() {
   }
 
   function enterSeason() {
+    if (blockIfCareerComplete()) return;
     if (season) syncSeasonClub(season);
     setScreen("season");
   }
@@ -1554,13 +1572,23 @@ export function App() {
     });
   }
 
-  // 30-season completion: open once, claim the global number once.
+  // 30-season completion: the finished career stays locked on this
+  // screen across refresh/sign-in until a new career starts. Claim the
+  // global number once; the historical record does not lock a fresh
+  // career (completedSeasons resets to 0 on restart).
   useEffect(() => {
+    if (careerLocked) {
+      if (!career.completion) {
+        updateCareer((d) => { ensureCareerCompletion(d); });
+        return;
+      }
+      setShowCompletion(true);
+    }
     const completion = career.completion;
     if (!completion) return;
-    if (!completion.celebrated) setShowCompletion(true);
-    if (completion.globalRank || completionClaimRef.current
-      || (completion.celebrated && !showCompletion)) return;
+    if (completion.globalRank || completionClaimRef.current) return;
+    // Claim when locked, or when viewing the historical certificate.
+    if (!careerLocked && !showCompletion) return;
     completionClaimRef.current = true;
     setCompletionRankPending(true);
     void (async () => {
@@ -1589,7 +1617,8 @@ export function App() {
       }
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [career.completion?.completedSeasons, career.completion?.celebrated, showCompletion]);
+  }, [careerLocked, career.completedSeasons, career.completion?.completedSeasons,
+    career.completion?.globalRank, showCompletion]);
 
   function deleteSeason() {
     setSeason(null);
@@ -3441,6 +3470,7 @@ export function App() {
       offerId: string; releaseClauseCoins: number;
     },
   ) {
+    if (blockIfCareerComplete()) return;
     const club = resolveClub(baseClub.id) ?? baseClub;
     // Poached by another club during a transfer window: he pays his
     // current contract's release clause himself, then signs the terms
@@ -3693,6 +3723,7 @@ export function App() {
 
   /** Accept the board's renewal offer after the contract expired. */
   function acceptRenewal(seasons: number) {
+    if (blockIfCareerComplete()) return;
     const renewal = career.renewal;
     if (!renewal) return;
     const club = resolveClub(renewal.clubId);
@@ -3756,6 +3787,7 @@ export function App() {
   }
 
   function startNextSeason() {
+    if (blockIfCareerComplete()) return;
     const cwcAlive = careerRef.current.cupRuns.some(
       (r) => r.format === "cwc" && r.status === "alive" && r.clubId === careerRef.current.contract?.clubId);
     if (cwcAlive) {
@@ -4297,9 +4329,16 @@ export function App() {
     });
     let completionCreated = false;
     updateCareer((d) => { completionCreated = ensureCareerCompletion(d); });
-    if (completionCreated) setShowCompletion(true);
-    if (titleCelebration) setCelebration(titleCelebration);
-    if (notes.length > 0) showNotice(notes.join(" · "));
+    if (completionCreated || isCareerCompleteLocked(careerRef.current)) {
+      // Season 30 is the end: no season-31 transition, no other splash
+      // in front of the locked completion screen.
+      setShowCompletion(true);
+      setCelebration(null);
+      setBallonSplash(null);
+    } else {
+      if (titleCelebration) setCelebration(titleCelebration);
+      if (notes.length > 0) showNotice(notes.join(" · "));
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [season?.currentRound, screen]);
 
@@ -5030,16 +5069,17 @@ export function App() {
       {ballonSplash && (
         <BallonSplash awards={ballonSplash} onDismiss={() => setBallonSplash(null)} />
       )}
-      {showCompletion && career.completion && (
+      {(careerLocked || showCompletion) && career.completion && (
         <CareerCompletionModal
           completion={career.completion}
           rankPending={completionRankPending}
+          locked={careerLocked}
           showNotice={showNotice}
           onClose={() => {
+            // Only reachable for the historical certificate during a
+            // later career; a locked career has no close button at all.
+            if (careerLocked) return;
             setShowCompletion(false);
-            updateCareer((d) => {
-              if (d.completion) d.completion.celebrated = true;
-            });
           }}
           onRestart={deleteCareer}
         />

@@ -1872,6 +1872,13 @@ export function defaultCareer(): CareerState {
 /** Seasons needed to finish the game and earn a global completion number. */
 export const CAREER_COMPLETION_SEASONS = 30;
 
+/** A career that has completed 30 seasons is finished for good: it stays
+ *  on the completion screen until the manager starts a brand-new career.
+ *  The historical completion record alone does not lock a fresh career. */
+export function isCareerCompleteLocked(career: CareerState): boolean {
+  return (career.completedSeasons ?? 0) >= CAREER_COMPLETION_SEASONS;
+}
+
 /** Estimate completed seasons for saves from before the explicit counter:
  *  one evaluated-season history entry per finished league season. */
 export function estimateCompletedSeasons(career: CareerState): number {
@@ -1948,10 +1955,12 @@ export function buildCareerCompletionSummary(
 /** Create/refresh the completion record once 30 seasons are evaluated.
  *  Returns true only when a new celebration should be shown. */
 export function ensureCareerCompletion(career: CareerState): boolean {
-  if ((career.completedSeasons ?? 0) < CAREER_COMPLETION_SEASONS) return false;
+  if (!isCareerCompleteLocked(career)) return false;
+  // Keep an existing record as-is once it covers the completed seasons.
+  // Older saves that played past 30 before the hard stop refresh their
+  // summary once, while keeping the historical global rank.
   if (career.completion
-    && career.completion.completedSeasons >= CAREER_COMPLETION_SEASONS
-    && career.completion.celebrated) return false;
+    && career.completion.completedSeasons >= career.completedSeasons) return false;
   const previousRank = career.completion?.globalRank ?? null;
   career.completion = {
     completedSeasons: career.completedSeasons,

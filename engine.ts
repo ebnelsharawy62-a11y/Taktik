@@ -387,6 +387,7 @@ function weightedPlayer(
   team: TeamState,
   weights: Record<string, number>,
   attrScore?: (p: Player) => number,
+  opts?: { qualityExponent?: number; repeatGoalPenalty?: number },
 ): Player | null {
   const entries = onPitchEntries(team)
     .map(({ player, slot }) => ({
@@ -399,7 +400,17 @@ function weightedPlayer(
   let total = 0;
   const scored = entries.map(({ p, base, eff }) => {
     const quality = attrScore ? attrScore(p) * fitnessFactor(p) : eff;
-    const w = base * Math.max(0.2, Math.pow(Math.max(0.05, (quality - 50) / 30), 0.7));
+    let w = base * Math.max(0.2, Math.pow(
+      Math.max(0.05, (quality - 50) / 30), opts?.qualityExponent ?? 0.7));
+    if (opts?.repeatGoalPenalty) {
+      // Defences key on a man who has already scored: repeat chances in
+      // the same match spread to team-mates instead of feeding one
+      // striker a hat-trick every other week (50+ goal seasons).
+      const scored = team.scorers.filter((g) =>
+        (g.playerKey && p.playerKey && g.playerKey === p.playerKey)
+        || g.name === p.name).length;
+      w *= Math.pow(opts.repeatGoalPenalty, scored);
+    }
     total += w;
     return { p, w };
   });
@@ -427,10 +438,12 @@ function chanceProbability(state: MatchState, side: Side): number {
   // and up to 4.0 once talent concentrated, with champions on 100+
   // points. A slightly lower base rate and a softer mismatch curve
   // keep dominant teams dominant without weekly blowouts.
-  let p = 0.080 * state.competition.intensity;
-  // Softer mismatch curve (was /23): dominant champions were taking
-  // 93-101 points with weekly 6+ goal blowouts in the 6-season test.
-  p *= Math.exp((attack - defense) / 36);
+  let p = 0.076 * state.competition.intensity;
+  // Softer mismatch curve: dominant champions were taking 93-105 points
+  // with frequent 6+ goal blowouts and 50+ goal top scorers in
+  // mismatched leagues. A flatter curve plus a slightly higher base
+  // keeps total goals realistic while trimming the extremes.
+  p *= Math.exp((attack - defense) / 44);
   p *= 1 + 0.10 * me.tactics.mentality; // own mentality
   p *= 1 + 0.06 * opp.tactics.mentality; // space behind an attacking opponent
   p *= [0.88, 1, 1.15][me.tactics.tempo] as number;
@@ -456,7 +469,8 @@ function chanceProbability(state: MatchState, side: Side): number {
   if (state.minute > 75 && diff > 0) p *= 0.9;
   // Game-state damping: a side already 2+ up eases off and the trailing
   // side pushes, which trims blowouts without flattening quality gaps.
-  if (diff >= 2) p *= 0.84;
+  if (diff >= 3) p *= 0.72;
+  else if (diff >= 2) p *= 0.82;
   else if (diff <= -2) p *= 1.07;
   // The opponent never rolls over: chasing the game late against the
   // manager they throw everything forward, and protecting a lead
@@ -517,13 +531,13 @@ function resolveChance(state: MatchState, side: Side, out: MatchEvent[]) {
   const opp = side === "home" ? state.away : state.home;
   // who gets the chance: finishing + positioning (being in the right place)
   const shooter = weightedPlayer(me, {
-    // Spread chances like real teams: at ST 55 the lone striker took
-    // half his team's goals and top scorers hit 50+ a season; even at
-    // 40 the 25-season test produced 46-63-goal top scorers in
-    // mismatched leagues, so the front three share a little more.
-    ST: 24, RW: 24, LW: 24, CAM: 27, RM: 18, LM: 18, RCM: 13, LCM: 13,
-    CM: 11, CDM: 6, RWB: 7, LWB: 7, RB: 4, LB: 4, CB: 6, RCB: 5, LCB: 5,
-  }, (p) => p.attrs.finishing * 0.6 + p.attrs.positioning * 0.4);
+    // Spread chances like real teams: the front line still leads, but
+    // wide men, the No.10 and midfield runners share enough that a
+    // league top scorer lands in the high-20s/low-30s, not 50+.
+    ST: 20, RW: 20, LW: 20, CAM: 20, RM: 16, LM: 16, RCM: 14, LCM: 14,
+    CM: 12, CDM: 7, RWB: 7, LWB: 7, RB: 5, LB: 5, CB: 7, RCB: 6, LCB: 6,
+  }, (p) => p.attrs.finishing * 0.6 + p.attrs.positioning * 0.4,
+  { qualityExponent: 0.35, repeatGoalPenalty: 0.68 });
   if (!shooter) return;
   const dm = displayMinute(state);
   me.stats.shots += 1;
@@ -570,7 +584,7 @@ function resolveChance(state: MatchState, side: Side, out: MatchEvent[]) {
   const shotScore = (shooter.attrs.finishing * 0.6 + shooter.attrs.shooting * 0.4)
     * fitnessFactor(shooter);
   const conversion = clamp(
-    0.09 + quality * 0.38 + (shotScore - 74) * 0.0032 - (gkScore - 74) * 0.0024,
+    0.090 + quality * 0.38 + (shotScore - 74) * 0.0021 - (gkScore - 74) * 0.0024,
     0.04, 0.55,
   );
   const roll = rnd();
@@ -658,7 +672,7 @@ function resolveCorner(state: MatchState, side: Side, out: MatchEvent[]) {
     .filter(({ player }) => player.name !== taker?.name)
     .map(({ player, slot }) => ({
       player,
-      w: ({ ST: 40, CB: 26, RCB: 26, LCB: 26, RW: 14, LW: 14, CDM: 12, CM: 10 } as Record<string, number>)[slot.code] ?? 4,
+      w: ({ ST: 30, CB: 28, RCB: 28, LCB: 28, RW: 15, LW: 15, CDM: 13, CM: 11 } as Record<string, number>)[slot.code] ?? 5,
       aerial: player.attrs.physical * 0.45 + player.attrs.positioning * 0.3
         + player.attrs.finishing * 0.25 + Math.max(0, player.heightCm - 182) * 0.8,
     }));

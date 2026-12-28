@@ -18,6 +18,11 @@ export function completionShareText(completion: CareerCompletion): string {
 export function CareerCompletionModal(props: {
   completion: CareerCompletion;
   rankPending: boolean;
+  /** True while the finished 30-season career is still the active one:
+   *  the screen cannot be closed or bypassed, only shared or restarted.
+   *  False only for viewing the historical certificate during a later,
+   *  already-started career. */
+  locked: boolean;
   onClose: () => void;
   onRestart: () => void;
   showNotice: (text: string) => void;
@@ -161,10 +166,12 @@ export function CareerCompletionModal(props: {
             className="w-full rounded-2xl bg-[var(--gold)] py-3 font-display text-lg font-extrabold text-black">
             شارك المسيرة 📣
           </button>
-          <button type="button" onClick={props.onClose}
-            className="w-full rounded-2xl border border-[var(--accent)] py-3 font-extrabold text-[var(--accent)]">
-            كمّل اللعب
-          </button>
+          {!props.locked && (
+            <button type="button" onClick={props.onClose}
+              className="w-full rounded-2xl border border-[var(--accent)] py-3 font-extrabold text-[var(--accent)]">
+              إغلاق الشهادة
+            </button>
+          )}
           {!confirmRestart ? (
             <button type="button" onClick={() => setConfirmRestart(true)}
               className="w-full rounded-2xl border border-[var(--border)] py-3 font-extrabold text-[var(--dim)]">
@@ -174,7 +181,7 @@ export function CareerCompletionModal(props: {
             <div className="rounded-2xl border border-[var(--danger)] p-3 text-center">
               <p className="font-bold">
                 متأكد؟ المسيرة الحالية هتتمسح وتبدأ من الصفر، لكن حساب جوجل
-                واليوزرنيم ورقم ختمك التاريخي هيفضلوا محفوظين.
+                واليوزرنيم ورقم ختمك التاريخي وملخصه هيفضلوا محفوظين.
               </p>
               <div className="mt-3 grid grid-cols-2 gap-2">
                 <button type="button" onClick={props.onRestart}
