@@ -349,6 +349,51 @@ export function App() {
     persistCareer(draft);
   }
 
+  /** Redeem a gift code. The current career is saved first, then the
+   *  Supabase RPC atomically records the redemption and adds the coins
+   *  to the saved career, so the reward cannot be lost or doubled. */
+  async function redeemGiftCode(code: string): Promise<{
+    ok: boolean; message: string;
+  }> {
+    if (!canSaveRef.current) {
+      return {
+        ok: false,
+        message: "سجل دخولك بجوجل الأول عشان تستبدل كود الهدية وتحفظ مكافأتك على حسابك.",
+      };
+    }
+    if (saveTimerRef.current !== null) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    const pendingSeason = pendingSeasonSaveRef.current;
+    pendingCareerSaveRef.current = null;
+    pendingSeasonSaveRef.current = null;
+    try {
+      if (pendingSeason !== null) {
+        await api.saveSeason({ seasonJson: pendingSeason });
+      }
+      await api.saveCareer({
+        careerJson: serializeCareer(careerRef.current),
+      });
+    } catch {
+      return {
+        ok: false,
+        message: "مش قادرين نحفظ مسيرتك دلوقتي، فما استبدلناش الكود. جرب تاني بعد شوية.",
+      };
+    }
+    const result = await api.redeemGiftCode({ code });
+    if (result.status !== "ok" || !result.rewardAmount) {
+      return { ok: false, message: result.message };
+    }
+    updateCareer((d) => {
+      d.coins = result.coinsBalance ?? d.coins + result.rewardAmount!;
+      pushLog(d, `استبدلت كود هدية وحصلت على ${result.rewardAmount} كوين.`);
+    });
+    flushPendingSaves();
+    showNotice(result.message);
+    return { ok: true, message: result.message };
+  }
+
   interface NewUnavailable {
     name: string; note: string; clubId: string;
     roundsLeft: number; reason: "suspension" | "injury";
@@ -4999,6 +5044,7 @@ export function App() {
           onTutorial={() => setScreen("tutorial")}
           onSaveUsername={(username) =>
             registerUsername(username, careerRef.current.managerName, true)}
+          onRedeemGiftCode={redeemGiftCode}
         />
       )}
       {screen === "club" && contractClub && (
@@ -10177,11 +10223,19 @@ function ProfileScreen(props: {
     ok: boolean; username: string | null;
     error: string | null; suggestions: string[];
   }>;
+  onRedeemGiftCode: (code: string) => Promise<{
+    ok: boolean; message: string;
+  }>;
 }) {
   const c = props.career;
   const [name, setName] = useState(c.managerName);
   const [age, setAge] = useState(String(c.managerAge));
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [giftCode, setGiftCode] = useState("");
+  const [giftBusy, setGiftBusy] = useState(false);
+  const [giftMessage, setGiftMessage] = useState<{
+    ok: boolean; text: string;
+  } | null>(null);
   const nextLicense = LICENSES.find((l) => l.level === c.license + 1);
   const r = c.record;
   const winPct = r.played > 0 ? Math.round((r.won / r.played) * 100) : 0;
@@ -10320,6 +10374,83 @@ function ProfileScreen(props: {
             تسجيل الخروج
           </button>
         ) : null}
+      </section>
+
+      <SectionTitle>كود هدية 🎁</SectionTitle>
+      <section className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4"
+        aria-label="استبدال كود هدية">
+        <p className="text-sm text-[var(--dim)]">
+          معاك كود هدية من إدارة «تكتيك»؟ اكتبه هنا والمكافأة هتتضاف
+          لمسيرتك فوراً. كل كود بيشتغل مرة واحدة لكل حساب.
+        </p>
+        {props.account?.status === "guest" || props.account?.status === "readonly" ? (
+          <>
+            <p className="mt-3 rounded-xl border border-[var(--gold)] px-3 py-2 text-sm font-bold text-[var(--gold)]">
+              سجل دخولك بجوجل الأول عشان تستبدل الكود وتحفظ مكافأتك على حسابك.
+            </p>
+            <button type="button"
+              onClick={() => { void api.signInWithGoogle(); }}
+              aria-label="تسجيل الدخول بجوجل لاستبدال كود هدية"
+              className="mt-3 w-full rounded-xl bg-white py-2.5 font-extrabold text-[#1f2937]">
+              تسجيل الدخول بجوجل (Gmail)
+            </button>
+          </>
+        ) : (
+          <>
+            <div className="mt-3 flex gap-2">
+              <input
+                value={giftCode}
+                onChange={(e) => {
+                  setGiftCode(e.target.value.slice(0, 40));
+                  setGiftMessage(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !giftBusy && giftCode.trim()) {
+                    e.currentTarget.blur();
+                    document.getElementById("redeem-gift-code")?.click();
+                  }
+                }}
+                placeholder="اكتب كود الهدية"
+                autoCapitalize="characters"
+                autoCorrect="off"
+                spellCheck={false}
+                maxLength={40}
+                aria-label="كود الهدية"
+                className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] px-3 py-2.5 text-center font-bold tracking-wider"
+              />
+              <button type="button" id="redeem-gift-code"
+                disabled={giftBusy || !giftCode.trim()}
+                onClick={() => {
+                  setGiftBusy(true);
+                  setGiftMessage(null);
+                  void props.onRedeemGiftCode(giftCode)
+                    .then((result) => {
+                      setGiftMessage({ ok: result.ok, text: result.message });
+                      if (result.ok) setGiftCode("");
+                    })
+                    .catch(() => setGiftMessage({
+                      ok: false,
+                      text: "حصلت مشكلة في استبدال الكود، جرب تاني بعد شوية.",
+                    }))
+                    .finally(() => setGiftBusy(false));
+                }}
+                aria-label="استبدال كود الهدية"
+                className="shrink-0 rounded-xl bg-[var(--gold)] px-4 py-2.5 font-extrabold text-black disabled:opacity-50">
+                {giftBusy ? "جاري الاستبدال…" : "استبدال الكود"}
+              </button>
+            </div>
+            {giftMessage && (
+              <p role="status"
+                className={`mt-3 rounded-xl border px-3 py-2 text-sm font-bold ${
+                  giftMessage.ok
+                    ? "border-[var(--accent)] text-[var(--accent)]"
+                    : "border-[var(--danger)] text-[var(--danger)]"
+                }`}>
+                {giftMessage.text}
+              </p>
+            )}
+          </>
+        )}
       </section>
 
       <SectionTitle>سجل المباريات</SectionTitle>

@@ -177,6 +177,32 @@ async function upsertSave(
   return { ok: true };
 }
 
+export type GiftRewardType = "coins";
+
+export interface GiftCodeResult {
+  status: "ok" | "invalid" | "already" | "guest" | "too_many" | "unavailable";
+  rewardType: GiftRewardType | null;
+  rewardAmount: number | null;
+  coinsBalance: number | null;
+  message: string;
+}
+
+/** Same normalization as Supabase: uppercase, no spaces or hyphens. */
+export function normalizeGiftCode(raw: string): string {
+  return raw.replace(/[\s-]+/g, "").toUpperCase();
+}
+
+export function giftCodeProblem(raw: string): string | null {
+  const code = normalizeGiftCode(raw);
+  if (code.length < 4 || code.length > 32) {
+    return "الكود لازم يكون من 4 لـ32 حرف أو رقم.";
+  }
+  if (!/^[A-Z0-9_]+$/.test(code)) {
+    return "الكود حروف إنجليزية وأرقام و_ بس، والمسافات والشرطات بتتشال تلقائياً.";
+  }
+  return null;
+}
+
 export const api = {
   /** تسجيل الدخول بجوجل: بيحوّل اللاعب لصفحة جوجل ويرجع لنفس الموقع. */
   async signInWithGoogle(): Promise<void> {
@@ -447,6 +473,100 @@ export const api = {
     if (error || !data) return { rank: null };
     const rank = Number((data as { rank?: unknown }).rank);
     return { rank: Number.isFinite(rank) && rank > 0 ? rank : null };
+  },
+
+  /** Redeem a gift code through the atomic Supabase RPC. The code itself
+   *  is never stored or checked in the frontend. Safe before the gift
+   *  SQL has been run: reports unavailable instead of throwing. */
+  async redeemGiftCode(args: { code: string }): Promise<GiftCodeResult> {
+    const problem = giftCodeProblem(args.code);
+    if (problem) {
+      return {
+        status: "invalid", rewardType: null, rewardAmount: null,
+        coinsBalance: null, message: problem,
+      };
+    }
+    if (!supabase) {
+      return {
+        status: "unavailable", rewardType: null, rewardAmount: null,
+        coinsBalance: null,
+        message: "أكواد الهدايا غير مفعلة حالياً.",
+      };
+    }
+    const userId = await currentUserId();
+    if (!userId) {
+      return {
+        status: "guest", rewardType: null, rewardAmount: null,
+        coinsBalance: null,
+        message: "سجل دخولك بجوجل الأول عشان تستبدل كود الهدية وتحفظ مكافأتك على حسابك.",
+      };
+    }
+    const { data, error } = await supabase.rpc("redeem_gift_code", {
+      p_code: normalizeGiftCode(args.code),
+    });
+    if (error || !data) {
+      const detail = `${error?.code ?? ""} ${error?.message ?? ""}`.toLowerCase();
+      const notInstalled = detail.includes("pgrst202")
+        || detail.includes("redeem_gift_code")
+        || detail.includes("schema cache")
+        || detail.includes("does not exist");
+      return {
+        status: "unavailable", rewardType: null, rewardAmount: null,
+        coinsBalance: null,
+        message: notInstalled
+          ? "أكواد الهدايا غير مفعلة حالياً."
+          : "حصلت مشكلة في استبدال الكود، جرب تاني بعد شوية.",
+      };
+    }
+    const row = (Array.isArray(data) ? data[0] : data) as {
+      status?: unknown; reward_type?: unknown;
+      reward_amount?: unknown; coins_balance?: unknown;
+    } | undefined;
+    const status = String(row?.status ?? "unavailable");
+    const rewardAmount = Number(row?.reward_amount);
+    const coinsBalance = Number(row?.coins_balance);
+    if (status === "ok" && Number.isFinite(rewardAmount) && rewardAmount > 0) {
+      return {
+        status: "ok",
+        rewardType: row?.reward_type === "coins" ? "coins" : null,
+        rewardAmount,
+        coinsBalance: Number.isFinite(coinsBalance) ? coinsBalance : null,
+        message: `مبروك يا كابتن! 🎁 اتضاف لحسابك ${rewardAmount} كوين.`,
+      };
+    }
+    if (status === "already") {
+      return {
+        status: "already", rewardType: null, rewardAmount: null,
+        coinsBalance: null,
+        message: "انت استبدلت الكود ده قبل كده على حسابك، وكل كود بيشتغل مرة واحدة لكل مدرب.",
+      };
+    }
+    if (status === "too_many") {
+      return {
+        status: "too_many", rewardType: null, rewardAmount: null,
+        coinsBalance: null,
+        message: "حاولت كتير في وقت قصير. استنى شوية وجرب تاني.",
+      };
+    }
+    if (status === "guest") {
+      return {
+        status: "guest", rewardType: null, rewardAmount: null,
+        coinsBalance: null,
+        message: "سجل دخولك بجوجل الأول عشان تستبدل كود الهدية.",
+      };
+    }
+    if (status === "invalid") {
+      return {
+        status: "invalid", rewardType: null, rewardAmount: null,
+        coinsBalance: null,
+        message: "الكود ده مش شغال. اتأكد إنك كاتبه صح وجرب تاني.",
+      };
+    }
+    return {
+      status: "unavailable", rewardType: null, rewardAmount: null,
+      coinsBalance: null,
+      message: "أكواد الهدايا غير مفعلة حالياً، أو مسيرتك لسه ما اتحفظتش. جرب تاني بعد شوية.",
+    };
   },
 
   async clearHistory(_args: Record<string, never>): Promise<{ ok: boolean }> {
