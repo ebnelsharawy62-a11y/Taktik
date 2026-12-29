@@ -34,7 +34,9 @@ import {
   cupStageCount, cupStageLabel, divisionChain, divisionIndex,
   FACILITY_INFO, FACILITY_MAX, LICENSES, MAX_CONTRACT_SEASONS, NOTIFICATION_CAP, NOTIFICATION_ICON,
   PRESS_CAP, RENEWAL_RAISE, ROLE_AR, STAFF_INFO, STAFF_MAX,
-  academyProspect, addNotification, addPress, advanceSeasonYear, askingPrice,
+  academyProspect, addNotification, addPress, advanceSeasonYear, applyClubMatchIncome,
+  applyTrophyPrize, askingPrice, clubEconomyOf, ensureClubEconomy, signSponsor,
+  sponsorOffers, stadiumCapacity, ticketQuote,
   baseWageM, boardMoodLabel, budgetOf, buyerTargetsPlayer, contractOffer,
   countryOf, cupDate, cupStageRound, currencyOf,
   CWC_STAGE_LABELS, cwcMatchDate, cwcWindowLabel, derbyOf,
@@ -45,7 +47,7 @@ import {
   maybeAiTransfer, movePlayer,
   deserializeCareer, ensureCareerCompletion, estimateCompletedSeasons, isCareerCompleteLocked,
   expireManagerOffers, leagueRounds, managerAttractiveness,
-  managerWindowKey, matchdayIncome, maybeManagerOffer, negotiateManagerOffer,
+  managerWindowKey, maybeManagerOffer, negotiateManagerOffer,
   normalizeContractTerms, pendingManagerOffers,
   objectiveMet, playerAcceptsMove, playerDemand, playerUpgradeCost,
   PLAYER_MAX_RATING, pruneCareerData, pushLog,
@@ -103,6 +105,8 @@ interface Celebration {
   subtitle: string;
   club: Club;
   coins: number;
+  /** Trophy prize money added to the club budget (league currency M). */
+  budgetPrizeM?: number;
 }
 
 const SPLASH_MS: Record<SplashItem["kind"], number> = {
@@ -606,6 +610,7 @@ export function App() {
           restoredCareer.formDip = parsed.formDip ?? {};
           restoredCareer.fitness = parsed.fitness ?? {};
           restoredCareer.storeBoosts = parsed.storeBoosts ?? {};
+          restoredCareer.clubEconomy = parsed.clubEconomy ?? {};
           restoredCareer.playerUpgrades = parsed.playerUpgrades ?? {};
           restoredCareer.trainingDaysLeft = Math.max(0, Math.min(
             TRAINING_DAYS_PER_MATCH, parsed.trainingDaysLeft ?? TRAINING_DAYS_PER_MATCH));
@@ -1852,6 +1857,19 @@ export function App() {
       }
       if (args.kind === "friendly") {
         d.xp += won ? 4 : 2;
+        if (d.contract?.clubId === club.id) {
+          const income = applyClubMatchIncome(d, club, {
+            outcome: won ? "W" : drew ? "D" : "L",
+            wasHome: args.wasHome,
+            kind: "friendly",
+            opponentTier: args.opponentTier,
+            derby: Boolean(derbyName),
+          });
+          const detail = args.wasHome
+            ? `تذاكر ${fmtMoney(income.ticketsM, club)} · حضور ${(income.attendance ?? 0).toLocaleString("ar-EG")}`
+            : `حصة بث وسفر ${fmtMoney(income.awayShareM, club)}`;
+          notes.push(`${args.wasHome ? "🏟️" : "✈️"} عائد الودية +${fmtMoney(income.totalM, club)} لميزانية النادي (${detail} · مكافأة نتيجة ${fmtMoney(income.resultPrizeM, club)})`);
+        }
       } else {
         // Coins are deliberately scarce: a win pays 3, a draw 1, a loss
         // nothing — and skipping/simulating the match pays nothing at
@@ -1882,6 +1900,47 @@ export function App() {
         notes.push(args.skipped
           ? `تخطيت المباراة فمفيش كوين المرة دي · +${xp} خبرة`
           : `+${coins} كوين · +${xp} خبرة`);
+        // Every official match pays the club: home gate receipts or an
+        // away broadcast/travel share, plus a result prize (win > draw
+        // > loss) and any sponsor installment that fell due.
+        if (d.contract?.clubId === club.id) {
+          const run = args.kind === "cup" && args.cupCompId
+            ? d.cupRuns.find((r) => r.compId === args.cupCompId)
+            : null;
+          const compKind = args.kind === "season" ? "league" as const
+            : run?.compId === "cwc" ? "cwc" as const
+            : run?.format === "playoffs" ? "playoffs" as const
+            : run?.kind === "continental" ? "continental" as const
+            : "cup" as const;
+          const formPoints = (d.recentForm ?? []).slice(-5)
+            .reduce((a, r) => a + (r === "W" ? 3 : r === "D" ? 1 : 0), 0);
+          const income = applyClubMatchIncome(d, club, {
+            outcome: won ? "W" : drew ? "D" : "L",
+            wasHome: args.wasHome,
+            kind: compKind,
+            opponentTier: args.opponentTier,
+            derby: Boolean(derbyName),
+            formPoints,
+          });
+          if (income.popularityDelta !== 0) {
+            d.popularity = Math.max(0, Math.min(100,
+              d.popularity + income.popularityDelta));
+          }
+          const prizeLabel = won ? "مكافأة الفوز" : drew ? "مكافأة التعادل" : "عائد النتيجة";
+          const detail = args.wasHome
+            ? `تذاكر ${fmtMoney(income.ticketsM, club)} · حضور ${(income.attendance ?? 0).toLocaleString("ar-EG")}/${(income.capacity ?? 0).toLocaleString("ar-EG")} · ${prizeLabel} ${fmtMoney(income.resultPrizeM, club)}`
+            : `حصة بث وسفر ${fmtMoney(income.awayShareM, club)} · ${prizeLabel} ${fmtMoney(income.resultPrizeM, club)}`;
+          notes.push(`${args.wasHome ? "🏟️" : "✈️"} عائد المباراة +${fmtMoney(income.totalM, club)} لميزانية النادي (${detail})`);
+          pushLog(d, `عائد مباراة ${args.opponentName ?? ""}: +${fmtMoney(income.totalM, club)} (${detail}).`);
+          if (income.sponsorM > 0) {
+            notes.push(`📣 دفعة إعلانات +${fmtMoney(income.sponsorM, club)}`);
+            addNotification(d, "board", "دفعة إعلانات النادي 📣",
+              `وصلت دفعة من عقد الرعاية بقيمة ${fmtMoney(income.sponsorM, club)} ودخلت ميزانية ${club.nameAr}.`, round);
+          }
+          if (income.popularityDelta < 0) {
+            notes.push("🎟️ سعر التذكرة العالي زعل الجمهور وقلل الحضور");
+          }
+        }
         // Form + setup familiarity: opponents raise their game against
         // a winning manager and study a setup that never changes.
         d.recentForm = [...(d.recentForm ?? []), won ? "W" : drew ? "D" : "L"]
@@ -2060,11 +2119,6 @@ export function App() {
           if (age >= 34) gain -= 0.014;
           else if (age >= 32) gain -= 0.007;
           d.growth[key] = Math.max(-3, Math.min(4.5, (d.growth[key] ?? 0) + gain));
-        }
-        if (args.wasHome) {
-          const income = matchdayIncome(club, fac);
-          d.budgets[club.id] = budgetOf(d, club) + income;
-          notes.push(`دخل الملعب +${fmtMoney(income, club)}`);
         }
         // Incoming offers arrive while a window is open.
         const nextRound = args.nextSeason?.currentRound ?? 1;
@@ -2570,12 +2624,15 @@ export function App() {
           d.popularity = Math.min(100, d.popularity + outcome.popularity);
           notes.push(...outcome.notes);
           if (outcome.champion) {
+            const budgetPrizeM = applyTrophyPrize(d, club,
+              run.compId === "cwc" ? "cwc"
+                : run.format === "playoffs" ? "playoffs" : "continental");
             d.trophies.push({
               title: run.nameAr, clubName: club.nameAr,
               seasonLabel: seasonLabel(d.seasonYear),
             });
-            pushLog(d, `🏆 بطل ${run.nameAr} مع ${club.nameAr}!${outcome.coins ? ` +${outcome.coins} كوين.` : ""}`);
-            notes.push(`🏆 بطل ${run.nameAr}!${outcome.coins ? ` +${outcome.coins} كوين` : ""}`);
+            pushLog(d, `🏆 بطل ${run.nameAr} مع ${club.nameAr}! جائزة البطولة ${fmtMoney(budgetPrizeM, club)} دخلت ميزانية النادي.${outcome.coins ? ` +${outcome.coins} كوين.` : ""}`);
+            notes.push(`🏆 بطل ${run.nameAr}! جائزة مالية +${fmtMoney(budgetPrizeM, club)} للميزانية${outcome.coins ? ` · +${outcome.coins} كوين` : ""}`);
             pendingCelebration = {
               title: run.compId === "cwc"
                 ? "بطل العالم للأندية! 🌍🏆"
@@ -2583,12 +2640,12 @@ export function App() {
               subtitle: run.compId === "cwc"
                 ? `${club.nameAr} على عرش العالم بقيادة ${d.managerName}! أبطال القارات كلهم سقطوا قدامك، والكأس العالمية في دولابك.`
                 : `${club.nameAr} يرفع كأس ${run.nameAr} بقيادة ${d.managerName} بعد الفوز في النهائي على ${args.opponentName ?? "المنافس"}. ليلة ما تتنسيش!`,
-              club, coins: outcome.coins,
+              club, coins: outcome.coins, budgetPrizeM,
             };
             addNotification(d, "cup", `🏆 بطل ${run.nameAr}!`,
               run.compId === "cwc"
-                ? `مبروك يا بطل العالم! ${club.nameAr} بطل كأس العالم للأندية${outcome.coins ? ` وحصلت على ${outcome.coins} كوين مكافأة` : ""}.`
-                : `مبروك! ${club.nameAr} بطل ${run.nameAr}${outcome.coins ? ` وحصلت على ${outcome.coins} كوين مكافأة` : ""}، وبكده ضمنت مكانك في كأس العالم للأندية آخر الموسم.`,
+                ? `مبروك يا بطل العالم! ${club.nameAr} بطل كأس العالم للأندية، وجائزة البطولة ${fmtMoney(budgetPrizeM, club)} دخلت ميزانية النادي${outcome.coins ? ` وحصلت على ${outcome.coins} كوين مكافأة` : ""}.`
+                : `مبروك! ${club.nameAr} بطل ${run.nameAr}، وجائزة البطولة ${fmtMoney(budgetPrizeM, club)} دخلت ميزانية النادي${outcome.coins ? ` وحصلت على ${outcome.coins} كوين مكافأة` : ""}، وبكده ضمنت مكانك في كأس العالم للأندية آخر الموسم.`,
               round);
             addPress(d, `${club.nameAr} بطل ${run.nameAr}!`,
               run.compId === "cwc"
@@ -2693,6 +2750,7 @@ export function App() {
           } else if (run.stage >= stageCount - 1) {
             run.status = "won";
             const trophyCoins = args.skipped ? 0 : 120;
+            const budgetPrizeM = applyTrophyPrize(d, club, "cup");
             d.coins += trophyCoins;
             d.xp += 100;
             d.popularity = Math.min(100, d.popularity + 6);
@@ -2700,15 +2758,15 @@ export function App() {
               title: run.nameAr, clubName: club.nameAr,
               seasonLabel: seasonLabel(d.seasonYear),
             });
-            pushLog(d, `🏆 بطل ${run.nameAr} مع ${club.nameAr}!${trophyCoins ? ` +${trophyCoins} كوين.` : ""}`);
-            notes.push(`🏆 بطل ${run.nameAr}!${trophyCoins ? ` +${trophyCoins} كوين` : ""}`);
+            pushLog(d, `🏆 بطل ${run.nameAr} مع ${club.nameAr}! جائزة البطولة ${fmtMoney(budgetPrizeM, club)} دخلت ميزانية النادي.${trophyCoins ? ` +${trophyCoins} كوين.` : ""}`);
+            notes.push(`🏆 بطل ${run.nameAr}! جائزة مالية +${fmtMoney(budgetPrizeM, club)} للميزانية${trophyCoins ? ` · +${trophyCoins} كوين` : ""}`);
             pendingCelebration = {
               title: `بطل ${run.nameAr}! 🏆`,
               subtitle: `${club.nameAr} يرفع الكأس بقيادة ${d.managerName} بعد الفوز في النهائي على ${args.opponentName ?? "المنافس"}${args.shootoutScore ? ` بركلات الترجيح ${args.shootoutScore}` : ""}. ليلة ما تتنسيش!`,
-              club, coins: trophyCoins,
+              club, coins: trophyCoins, budgetPrizeM,
             };
             addNotification(d, "cup", `🏆 بطل ${run.nameAr}!`,
-              `مبروك! ${club.nameAr} بطل ${run.nameAr}${trophyCoins ? ` وحصلت على ${trophyCoins} كوين مكافأة` : ""}.`, round);
+              `مبروك! ${club.nameAr} بطل ${run.nameAr}، وجائزة البطولة ${fmtMoney(budgetPrizeM, club)} دخلت ميزانية النادي${trophyCoins ? ` وحصلت على ${trophyCoins} كوين مكافأة` : ""}.`, round);
             addPress(d, `${club.nameAr} بطل ${run.nameAr}!`,
               `رفع ${club.nameAr} كأس ${run.nameAr} بعد نهائي مثير أمام ${args.opponentName ?? "المنافس"}، ليضيف ${d.managerName} لقباً جديداً لسجله التدريبي.`,
               "title", round);
@@ -3952,6 +4010,7 @@ export function App() {
           `المركز ${position} وحققت ${met.length} من مهام الإدارة. مكافآتك ${rewards} كوين.`, null);
       }
       if (position === 1) {
+        const budgetPrizeM = applyTrophyPrize(d, club, "league");
         d.coins += 180;
         d.xp += 200;
         d.popularity = Math.min(100, d.popularity + 8);
@@ -3959,12 +4018,12 @@ export function App() {
           title: LEAGUES.find((l) => l.id === season.leagueId)?.nameAr ?? "الدوري", clubName: club.nameAr,
           seasonLabel: seasonLabel(d.seasonYear),
         });
-        notes.push("🏆 بطل الدوري! +180 كوين");
-        pushLog(d, `🏆 بطل ${leagueOf(club)?.nameAr} مع ${club.nameAr}!`);
+        notes.push(`🏆 بطل الدوري! جائزة مالية +${fmtMoney(budgetPrizeM, club)} للميزانية · +180 كوين`);
+        pushLog(d, `🏆 بطل ${leagueOf(club)?.nameAr} مع ${club.nameAr}! جائزة الدوري ${fmtMoney(budgetPrizeM, club)} دخلت ميزانية النادي.`);
         titleCelebration = {
           title: `بطل ${leagueOf(club)?.nameAr ?? "الدوري"}! 🏆`,
           subtitle: `${club.nameAr} يرفع درع الدوري بقيادة ${d.managerName} بعد موسم كامل من الكفاح. الجماهير بتحتفل والكأس في دولابك!`,
-          club, coins: 180,
+          club, coins: 180, budgetPrizeM,
         };
         addPress(d, `${club.nameAr} بطل ${leagueOf(club)?.nameAr ?? "الدوري"}!`,
           `توج ${club.nameAr} بلقب ${leagueOf(club)?.nameAr ?? "الدوري"} لموسم ${seasonLabel(d.seasonYear)} بقيادة المدرب ${d.managerName}، بعدما أنهى الموسم في الصدارة بـ${row.points} نقطة.`,
@@ -11207,7 +11266,7 @@ function ClubScreen(props: {
   onSquadChanged: () => void;
 }) {
   const { career, club, season } = props;
-  const [tab, setTab] = useState<"facilities" | "market" | "contracts" | "calendar" | "contract">("facilities");
+  const [tab, setTab] = useState<"economy" | "facilities" | "market" | "contracts" | "calendar" | "contract">("economy");
   const fac = facilitiesOf(career, club);
   const budget = budgetOf(career, club);
   const cal = seasonCalendar(career.seasonYear, season?.totalRounds ?? 38);
@@ -11229,6 +11288,41 @@ function ClubScreen(props: {
       pushLog(d, `طورت ${info?.name} في ${club.nameAr} للمستوى ${level + 1} مقابل ${fmtMoney(cost, club)}.`);
     });
     props.showNotice(`${info?.icon} ${info?.name} بقى مستوى ${level + 1}!`);
+  }
+
+  const economy = clubEconomyOf(career, club);
+  const quote = ticketQuote(club, fac, economy.ticketRatio, {
+    popularity: career.popularity,
+  });
+  const offers = sponsorOffers(club, career.popularity, career.trophies.length);
+  const seasonIncomeTotal = economy.seasonIncome.ticketsM
+    + economy.seasonIncome.awayShareM + economy.seasonIncome.resultPrizeM
+    + economy.seasonIncome.sponsorM + economy.seasonIncome.trophyPrizeM;
+  const fmtTicket = (price: number) =>
+    `${price.toLocaleString("ar-EG", { maximumFractionDigits: 2 })} ${currencyOf(club).code}`;
+
+  function setTicketRatio(ratio: number) {
+    const next = Math.max(0.5, Math.min(2.5, Math.round(ratio * 10) / 10));
+    props.updateCareer((d) => {
+      ensureClubEconomy(d, club).ticketRatio = next;
+    });
+    const q = ticketQuote(club, fac, next, { popularity: career.popularity });
+    props.showNotice(`🎟️ سعر التذكرة بقى ${fmtTicket(q.ticketPrice)}، والحضور المتوقع حوالي ${q.attendance.toLocaleString("ar-EG")} وعائد التذاكر ${fmtMoney(q.revenueM, club)} في مباراة بيتية عادية.`);
+  }
+
+  function chooseSponsor(offerId: string) {
+    const offer = offers.find((o) => o.id === offerId);
+    if (!offer) return;
+    let result: ReturnType<typeof signSponsor> | null = null as ReturnType<typeof signSponsor> | null;
+    props.updateCareer((d) => {
+      result = signSponsor(d, club, offer);
+      if (result.ok) {
+        pushLog(d, result.message);
+        addNotification(d, "board", `عقد إعلانات ${club.nameAr} 📣`,
+          `${result.message} قيمة العقد ${fmtMoney(offer.annualM, club)} في الموسم، وتوصل على دفعات كل 5 مباريات رسمية.`, null);
+      }
+    });
+    props.showNotice(result?.message ?? "معرفناش نوقع عقد الإعلانات.");
   }
 
   return (
@@ -11272,8 +11366,9 @@ function ClubScreen(props: {
         </div>
       </div>
 
-      <div className="mt-4 grid grid-cols-5 gap-1.5" role="tablist" aria-label="أقسام إدارة النادي">
+      <div className="mt-4 grid grid-cols-3 gap-1.5" role="tablist" aria-label="أقسام إدارة النادي">
         {([
+          ["economy", "الاستاد والإعلانات"],
           ["facilities", "المنشآت"],
           ["market", `الانتقالات${pendingOffers.length > 0 ? ` (${pendingOffers.length})` : ""}`],
           ["contracts", `عقود اللاعبين${expiringPlayers(club, career.seasonYear).length > 0 ? ` ⚠️${expiringPlayers(club, career.seasonYear).length}` : ""}`],
@@ -11292,13 +11387,149 @@ function ClubScreen(props: {
         ))}
       </div>
 
+      {tab === "economy" && (
+        <section className="mt-4 space-y-3" aria-label="الاستاد والإعلانات">
+          <div className="rounded-3xl border border-[var(--gold)] bg-[var(--surface)] p-4">
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="font-display text-lg font-bold">🏟️ الاستاد</h3>
+              <span className="text-[var(--gold)]" aria-label={`مستوى الاستاد ${fac.stadium} من ${FACILITY_MAX}`}>
+                {"★".repeat(fac.stadium)}<span className="text-[var(--dim)]">{"★".repeat(FACILITY_MAX - fac.stadium)}</span>
+              </span>
+            </div>
+            <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+              <div className="rounded-2xl bg-[var(--bg)] p-2.5">
+                <div className="font-display font-extrabold">{quote.capacity.toLocaleString("ar-EG")}</div>
+                <div className="text-[11px] text-[var(--dim)]">سعة الاستاد</div>
+              </div>
+              <div className="rounded-2xl bg-[var(--bg)] p-2.5">
+                <div className="font-display font-extrabold">{quote.attendance.toLocaleString("ar-EG")}</div>
+                <div className="text-[11px] text-[var(--dim)]">حضور متوقع ({Math.round(quote.attendanceRate * 100)}%)</div>
+              </div>
+              <div className="rounded-2xl bg-[var(--bg)] p-2.5">
+                <div className="font-display font-extrabold text-[var(--gold)]">{fmtMoney(quote.revenueM, club)}</div>
+                <div className="text-[11px] text-[var(--dim)]">عائد تذاكر مباراة بيتية</div>
+              </div>
+            </div>
+            <p className="mt-3 text-sm text-[var(--dim)]">
+              سعر التذكرة الحالي <b className="text-[var(--text)]">{fmtTicket(quote.ticketPrice)}</b>
+              {" "}(السعر العادل حوالي {fmtTicket(quote.fairTicketPrice)}).
+              ارفع السعر فيزيد عائد التذكرة الواحدة لكن الحضور يقل، ولو غليته قوي
+              الجمهور يزعل وشعبيتك تنزل. المباريات الكبيرة والديربيات تجيب حضوراً أعلى.
+            </p>
+            <div className="mt-3 flex items-center gap-2">
+              <button type="button" aria-label="خفض سعر التذكرة"
+                onClick={() => setTicketRatio(economy.ticketRatio - 0.1)}
+                className="flex-1 rounded-xl border border-[var(--border)] bg-[var(--bg)] py-2.5 font-extrabold">− أرخص</button>
+              <div className="min-w-20 text-center font-display text-lg font-extrabold" aria-label="مستوى سعر التذكرة">
+                ×{economy.ticketRatio.toFixed(1)}
+              </div>
+              <button type="button" aria-label="رفع سعر التذكرة"
+                onClick={() => setTicketRatio(economy.ticketRatio + 0.1)}
+                className="flex-1 rounded-xl bg-[var(--accent)] py-2.5 font-extrabold text-[var(--on-accent)]">أغلى +</button>
+            </div>
+            <div className="mt-2 grid grid-cols-4 gap-1.5">
+              {([0.7, 1, 1.4, 1.8] as const).map((ratio) => (
+                <button key={ratio} type="button" onClick={() => setTicketRatio(ratio)}
+                  aria-label={`ضبط سعر التذكرة على ${ratio} من السعر العادل`}
+                  className={`rounded-xl py-2 text-sm font-bold ${Math.abs(economy.ticketRatio - ratio) < 0.01
+                    ? "bg-[var(--gold)] text-black"
+                    : "border border-[var(--border)] bg-[var(--bg)]"}`}>
+                  {ratio === 0.7 ? "شعبي ×0.7" : ratio === 1 ? "عادل ×1" : ratio === 1.4 ? "مربح ×1.4" : "فاخر ×1.8"}
+                </button>
+              ))}
+            </div>
+            {fac.stadium < FACILITY_MAX ? (
+              <button type="button" onClick={() => upgradeFacility("stadium")}
+                aria-label={`تطوير الاستاد للمستوى ${fac.stadium + 1} مقابل ${fmtMoney(facilityUpgradeCost(club, fac.stadium), club)}`}
+                className="mt-3 w-full rounded-xl bg-[var(--gold)] py-2.5 font-extrabold text-black">
+                طوّر الاستاد للمستوى {fac.stadium + 1} · سعة {stadiumCapacity(club, { ...fac, stadium: fac.stadium + 1 }).toLocaleString("ar-EG")} · {fmtMoney(facilityUpgradeCost(club, fac.stadium), club)}
+              </button>
+            ) : (
+              <p className="mt-3 rounded-xl bg-[var(--surface2)] py-2.5 text-center font-bold text-[var(--accent)]">الاستاد في أعلى مستوى ✓</p>
+            )}
+            <p className="mt-2 text-xs text-[var(--dim)]">
+              كل مباراة لها عائد: على أرضك تذاكر + مكافأة نتيجة، وخارج أرضك حصة بث وسفر
+              أقل + مكافأة نتيجة. الفوز أعلى من التعادل والخسارة، وتفصيل العائد يظهر بعد كل مباراة.
+            </p>
+          </div>
+
+          <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <h3 className="font-display text-lg font-bold">📣 إعلانات النادي والرعاية</h3>
+            {economy.sponsor ? (
+              <div className="mt-2 rounded-2xl bg-[var(--bg)] p-3 text-sm">
+                <b>{economy.sponsor.nameAr}</b> · {fmtMoney(economy.sponsor.annualM, club)} في الموسم
+                · باقي {economy.sponsor.seasonsLeft} {economy.sponsor.seasonsLeft === 1 ? "موسم" : "مواسم"}
+                <span className="block text-[var(--dim)]">
+                  وصل الموسم ده {fmtMoney(economy.sponsorPaidThisSeasonM, club)} من دفعات العقد،
+                  والدفعة الجاية بعد {Math.max(0, 5 - economy.sponsorMatches)} مباريات رسمية.
+                  {economy.sponsor.seasonsLeft <= 1 ? " تقدر تجدد من العروض تحت." : ""}
+                </span>
+              </div>
+            ) : (
+              <p className="mt-1 text-sm text-[var(--dim)]">
+                لسه مفيش عقد إعلانات. اختر راعياً: مكافأة توقيع فورية، وباقي قيمة العقد
+                توصل على دفعات كل 5 مباريات رسمية وتدخل ميزانية النادي.
+              </p>
+            )}
+            <div className="mt-3 space-y-2">
+              {offers.map((offer) => {
+                const blocked = Boolean(offer.lockedReason)
+                  || Boolean(economy.sponsor && economy.sponsor.seasonsLeft > 1);
+                return (
+                  <div key={offer.id} className="rounded-2xl border border-[var(--border)] bg-[var(--bg)] p-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-bold">{offer.nameAr}</div>
+                        <div className="text-xs text-[var(--dim)]">{offer.descAr}</div>
+                      </div>
+                      <div className="shrink-0 text-left">
+                        <div className="font-display font-extrabold text-[var(--gold)]">{fmtMoney(offer.annualM, club)}</div>
+                        <div className="text-[11px] text-[var(--dim)]">/ موسم · {offer.years} {offer.years === 1 ? "موسم" : "مواسم"}</div>
+                      </div>
+                    </div>
+                    <div className="mt-1 text-xs text-[var(--dim)]">
+                      مكافأة توقيع فورية {fmtMoney(offer.signingBonusM, club)}
+                      {offer.lockedReason ? ` · 🔒 ${offer.lockedReason}` : ""}
+                    </div>
+                    <button type="button" disabled={blocked} onClick={() => chooseSponsor(offer.id)}
+                      aria-label={`${economy.sponsor ? "تجديد" : "توقيع"} عقد ${offer.nameAr}`}
+                      className="mt-2 w-full rounded-xl bg-[var(--accent)] py-2.5 font-bold text-[var(--on-accent)] disabled:cursor-not-allowed disabled:opacity-40">
+                      {economy.sponsor && economy.sponsor.seasonsLeft > 1
+                        ? "عندك عقد شغال"
+                        : economy.sponsor ? `جدد مع ${offer.nameAr}` : `وقّع مع ${offer.nameAr}`}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="rounded-3xl border border-[var(--border)] bg-[var(--surface)] p-4">
+            <h3 className="font-display font-bold">💰 دخل النادي الموسم ده</h3>
+            <ul className="mt-2 space-y-1.5 text-sm">
+              <li className="flex justify-between"><span>🎟️ تذاكر الاستاد</span><b>{fmtMoney(economy.seasonIncome.ticketsM, club)}</b></li>
+              <li className="flex justify-between"><span>✈️ حصص المباريات الخارجية</span><b>{fmtMoney(economy.seasonIncome.awayShareM, club)}</b></li>
+              <li className="flex justify-between"><span>⚽ مكافآت النتائج</span><b>{fmtMoney(economy.seasonIncome.resultPrizeM, club)}</b></li>
+              <li className="flex justify-between"><span>📣 الإعلانات والرعاية</span><b>{fmtMoney(economy.seasonIncome.sponsorM, club)}</b></li>
+              <li className="flex justify-between"><span>🏆 جوائز البطولات</span><b>{fmtMoney(economy.seasonIncome.trophyPrizeM, club)}</b></li>
+              <li className="flex justify-between border-t border-[var(--border)] pt-2 text-base">
+                <span>الإجمالي</span><b className="text-[var(--gold)]">{fmtMoney(seasonIncomeTotal, club)}</b>
+              </li>
+            </ul>
+            <p className="mt-2 text-xs text-[var(--dim)]">
+              الدخل ده بيتضاف لميزانية النادي أول بأول عشان تقدر تشتري لاعبين وتطور المنشآت.
+            </p>
+          </div>
+        </section>
+      )}
+
       {tab === "facilities" && (
         <section className="mt-4 space-y-3" aria-label="منشآت النادي">
           <p className="text-sm text-[var(--dim)]">
-            طوّر منشآت النادي من ميزانيته عشان لاعبيك يتطوروا أسرع، والإصابات تقل،
-            ودخل الملعب يزيد. التطوير بيأثر فعلاً في المحاكاة والموسم.
+            طوّر منشآت النادي من ميزانيته عشان لاعبيك يتطوروا أسرع والإصابات تقل.
+            تطوير الاستاد وسعر التذكرة والإعلانات في خانة «الاستاد والإعلانات».
           </p>
-          {FACILITY_INFO.map((info) => {
+          {FACILITY_INFO.filter((info) => info.id !== "stadium").map((info) => {
             const level = fac[info.id];
             const cost = level < FACILITY_MAX ? facilityUpgradeCost(club, level) : null;
             return (
@@ -13188,6 +13419,9 @@ function CelebrationSplash(props: {
       <span className="splash-rise mt-3 block rounded-full bg-white/10 px-4 py-1.5 font-bold text-white">
         المدرب البطل: {props.managerName}
         {celebration.coins > 0 ? ` · +${celebration.coins} كوين 🪙` : ""}
+        {celebration.budgetPrizeM
+          ? ` · جائزة مالية +${fmtMoney(celebration.budgetPrizeM, celebration.club)} لميزانية النادي 💰`
+          : ""}
       </span>
       <span className="absolute inset-x-0 bottom-0 pb-safe">
         <span className="block pb-5 text-sm text-white/55">دوس في أي مكان للمتابعة 🎉</span>

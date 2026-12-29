@@ -232,7 +232,7 @@ export const FACILITY_INFO: {
 }[] = [
   {
     id: "stadium", name: "الملعب", icon: "🏟️",
-    desc: (l) => `دخل مباريات على ملعبك +${l * 18}% وأفضلية جماهيرية في المباريات البيتية`,
+    desc: (l) => `سعة وحضور وعائد تذاكر أعلى في مبارياتك على أرضك، وأفضلية جماهيرية بيتية (مستوى ${l})`,
   },
   {
     id: "training", name: "مركز التدريب وأسلوبه", icon: "🏋️",
@@ -265,6 +265,394 @@ export function facilityUpgradeCost(club: Club, currentLevel: number): number {
 export function matchdayIncome(club: Club, facilities: Facilities): number {
   return economyOf(club).incomeBase * (club.tier / 70)
     * (0.6 + facilities.stadium * 0.22);
+}
+
+// ---------------------------------------------------------- club economy
+export type ClubCompetitionKind = "league" | "cup" | "continental" | "cwc" | "playoffs" | "friendly";
+
+export interface SponsorContract {
+  id: string;
+  nameAr: string;
+  annualM: number;
+  seasonsLeft: number;
+  signedYear: number;
+}
+
+export interface ClubEconomyState {
+  /** 1 = the fair local ticket price; the player can set 0.5..2.5. */
+  ticketRatio: number;
+  sponsor: SponsorContract | null;
+  /** Official matches since the last sponsor installment. */
+  sponsorMatches: number;
+  /** Sponsor money already paid in the current season (cap = annualM). */
+  sponsorPaidThisSeasonM: number;
+  seasonYear: number;
+  seasonIncome: {
+    ticketsM: number;
+    awayShareM: number;
+    resultPrizeM: number;
+    sponsorM: number;
+    trophyPrizeM: number;
+  };
+}
+
+export function defaultClubEconomy(seasonYear: number): ClubEconomyState {
+  return {
+    ticketRatio: 1,
+    sponsor: null,
+    sponsorMatches: 0,
+    sponsorPaidThisSeasonM: 0,
+    seasonYear,
+    seasonIncome: {
+      ticketsM: 0, awayShareM: 0, resultPrizeM: 0, sponsorM: 0, trophyPrizeM: 0,
+    },
+  };
+}
+
+/**
+ * Small-division budgets sit far below their league income base, so the
+ * new income lines (not gate receipts, which already existed) scale down
+ * there instead of letting one season buy a whole squad.
+ */
+export function clubEconomyScale(club: Club): number {
+  const eco = economyOf(club);
+  return Math.max(0.45, Math.min(1,
+    Math.sqrt(initialBudget(club) / Math.max(0.0001, eco.incomeBase * 60))));
+}
+
+export function clubEconomyOf(career: CareerState, club: Club): ClubEconomyState {
+  const saved = career.clubEconomy?.[club.id];
+  if (!saved) return defaultClubEconomy(career.seasonYear);
+  const base = defaultClubEconomy(saved.seasonYear ?? career.seasonYear);
+  return {
+    ...base,
+    ...saved,
+    ticketRatio: Math.max(0.5, Math.min(2.5, saved.ticketRatio ?? 1)),
+    sponsor: saved.sponsor ?? null,
+    seasonIncome: { ...base.seasonIncome, ...(saved.seasonIncome ?? {}) },
+  };
+}
+
+export function ensureClubEconomy(career: CareerState, club: Club): ClubEconomyState {
+  career.clubEconomy = career.clubEconomy ?? {};
+  const state = clubEconomyOf(career, club);
+  if (state.seasonYear < career.seasonYear) {
+    state.seasonYear = career.seasonYear;
+    state.sponsorMatches = 0;
+    state.sponsorPaidThisSeasonM = 0;
+    state.seasonIncome = defaultClubEconomy(career.seasonYear).seasonIncome;
+  }
+  career.clubEconomy[club.id] = state;
+  return state;
+}
+
+/** Plausible capacity from club size and the stadium facility level. */
+export function stadiumCapacity(club: Club, facilities: Facilities): number {
+  const base = 6000 * Math.exp(Math.max(-0.85, (club.tier - 58) / 13));
+  const levelFactor = 0.75 + facilities.stadium * 0.3;
+  return Math.round(Math.max(2500, Math.min(92000, base * levelFactor)) / 100) * 100;
+}
+
+export interface TicketQuote {
+  capacity: number;
+  attendance: number;
+  attendanceRate: number;
+  ticketPrice: number; // league currency units, not millions
+  revenueM: number;
+  fairTicketPrice: number;
+}
+
+/**
+ * Gate receipts for one home match. The fair price is calibrated so the
+ * old matchday income stays the anchor; raising the price lifts revenue
+ * up to a point, then empty seats (and annoyed fans) win.
+ */
+export function ticketQuote(
+  club: Club,
+  facilities: Facilities,
+  ticketRatio: number,
+  opts: {
+    popularity?: number;
+    opponentTier?: number;
+    competition?: ClubCompetitionKind;
+    derby?: boolean;
+    formPoints?: number; // points from the last five, 0..15
+  } = {},
+): TicketQuote {
+  const ratio = Math.max(0.5, Math.min(2.5, ticketRatio));
+  const capacity = stadiumCapacity(club, facilities);
+  const compBoost = opts.competition === "cwc" ? 0.16
+    : opts.competition === "continental" ? 0.12
+    : opts.competition === "cup" || opts.competition === "playoffs" ? 0.07
+    : opts.competition === "friendly" ? -0.18 : 0;
+  const demand = Math.max(0.16, Math.min(1,
+    0.84
+    - 0.42 * (ratio - 1)
+    + ((opts.popularity ?? 50) - 50) * 0.0016
+    + ((opts.opponentTier ?? club.tier) - club.tier) * 0.006
+    + ((opts.formPoints ?? 7) - 7) * 0.008
+    + compBoost
+    + (opts.derby ? 0.1 : 0),
+  ));
+  const attendance = Math.round(capacity * demand);
+  // Anchor: at the fair price and a normal crowd the gate is close to
+  // the pre-existing home-match income, slightly trimmed because wins,
+  // sponsors and prizes now add separate income lines.
+  const fairGateM = matchdayIncome(club, facilities) * 0.92;
+  const fairTicketPrice = Math.max(1,
+    (fairGateM * 1_000_000) / Math.max(1, capacity * 0.84));
+  const ticketPrice = fairTicketPrice * ratio;
+  const revenueM = roundMoney((attendance * ticketPrice) / 1_000_000);
+  return {
+    capacity,
+    attendance,
+    attendanceRate: demand,
+    ticketPrice: Math.round(ticketPrice * 100) / 100,
+    revenueM,
+    fairTicketPrice: Math.round(fairTicketPrice * 100) / 100,
+  };
+}
+
+function competitionFactor(kind: ClubCompetitionKind): number {
+  return kind === "cwc" ? 3
+    : kind === "continental" ? 2.2
+    : kind === "playoffs" ? 1.6
+    : kind === "cup" ? 1.35
+    : kind === "friendly" ? 0.35 : 1;
+}
+
+/** Result prize for every match: a win pays clearly more than a draw/loss. */
+export function matchResultPrizeM(
+  club: Club,
+  outcome: "W" | "D" | "L",
+  kind: ClubCompetitionKind,
+  opponentTier = club.tier,
+  derby = false,
+): number {
+  const base = outcome === "W" ? 0.34 : outcome === "D" ? 0.13 : 0.05;
+  const opponentFactor = Math.max(0.75, Math.min(1.35,
+    1 + (opponentTier - club.tier) * 0.018));
+  return roundMoney(economyOf(club).incomeBase * base * clubEconomyScale(club)
+    * competitionFactor(kind) * opponentFactor * (derby ? 1.25 : 1));
+}
+
+/** Away share: broadcast/travel money, deliberately below home gate receipts. */
+export function awayMatchShareM(
+  club: Club,
+  kind: ClubCompetitionKind,
+  opponentTier = club.tier,
+  derby = false,
+): number {
+  const opponentFactor = Math.max(0.8, Math.min(1.3,
+    1 + (opponentTier - club.tier) * 0.014));
+  return roundMoney(economyOf(club).incomeBase * 0.1 * clubEconomyScale(club)
+    * competitionFactor(kind) * opponentFactor * (derby ? 1.2 : 1));
+}
+
+/** One-off prize money for lifting a trophy, scaled to the competition. */
+export function trophyPrizeM(
+  club: Club,
+  kind: ClubCompetitionKind | "league",
+): number {
+  const factor = kind === "cwc" ? 35
+    : kind === "continental" ? 20
+    : kind === "playoffs" ? 10
+    : kind === "league" ? 9
+    : kind === "cup" ? 7 : 0;
+  const clubFactor = Math.max(0.65, Math.min(1.25, club.tier / 70));
+  return roundMoney(economyOf(club).incomeBase * factor * clubFactor
+    * clubEconomyScale(club));
+}
+
+export interface SponsorOffer {
+  id: string;
+  nameAr: string;
+  descAr: string;
+  years: number;
+  annualM: number;
+  signingBonusM: number;
+  lockedReason: string | null;
+}
+
+export function sponsorOffers(
+  club: Club,
+  popularity: number,
+  trophyCount: number,
+): SponsorOffer[] {
+  const eco = economyOf(club);
+  const clubFactor = (0.68 + club.tier / 100)
+    * (0.85 + Math.max(0, Math.min(100, popularity)) / 333)
+    * (1 + Math.min(0.18, trophyCount * 0.02));
+  const make = (
+    id: string, nameAr: string, descAr: string, years: number,
+    factor: number, lockedReason: string | null,
+  ): SponsorOffer => {
+    const annualM = roundMoney(eco.incomeBase * factor * clubFactor
+      * clubEconomyScale(club));
+    return {
+      id, nameAr, descAr, years, annualM,
+      signingBonusM: roundMoney(annualM * 0.15),
+      lockedReason,
+    };
+  };
+  return [
+    make("local", "راعٍ محلي", "إعلانات ملعب وقميص من شركات مدينتك، عقد قصير وآمن.", 1, 2.4, null),
+    make("regional", "راعٍ إقليمي", "حملة إعلانية أوسع في بلدك وقارتك مقابل التزام موسمين.", 2, 3.6,
+      eco.reputation >= 35 || club.tier >= 62 ? null
+        : "محتاج سمعة دوري أو نادٍ أقوى عشان راعٍ إقليمي يقتنع."),
+    make("global", "راعٍ عالمي", "صفقة إعلانية كبيرة لثلاثة مواسم للأندية المشهورة والبطلة.", 3, 5,
+      eco.reputation >= 65 && (popularity >= 60 || trophyCount >= 2 || club.tier >= 75)
+        ? null
+        : "محتاج شعبية 60% أو بطولتين، وفي دوري قوي السمعة."),
+  ];
+}
+
+export interface ClubMatchIncome {
+  ticketsM: number;
+  awayShareM: number;
+  resultPrizeM: number;
+  sponsorM: number;
+  totalM: number;
+  attendance: number | null;
+  capacity: number | null;
+  ticketPrice: number | null;
+  popularityDelta: number;
+}
+
+/**
+ * Book one match's money into the club budget and season ledger.
+ * Home: gate receipts + result prize. Away: smaller broadcast/travel
+ * share + result prize. Sponsor installments land every five official
+ * matches, capped at the annual value.
+ */
+export function applyClubMatchIncome(
+  career: CareerState,
+  club: Club,
+  args: {
+    outcome: "W" | "D" | "L";
+    wasHome: boolean;
+    kind: ClubCompetitionKind;
+    opponentTier?: number;
+    derby?: boolean;
+    formPoints?: number;
+  },
+): ClubMatchIncome {
+  const state = ensureClubEconomy(career, club);
+  const facilities = facilitiesOf(career, club);
+  let ticketsM = 0;
+  let awayShareM = 0;
+  let attendance: number | null = null;
+  let capacity: number | null = null;
+  let ticketPrice: number | null = null;
+  let popularityDelta = 0;
+  if (args.wasHome) {
+    const quote = ticketQuote(club, facilities, state.ticketRatio, {
+      popularity: career.popularity,
+      opponentTier: args.opponentTier,
+      competition: args.kind,
+      derby: args.derby,
+      formPoints: args.formPoints,
+    });
+    ticketsM = quote.revenueM;
+    attendance = quote.attendance;
+    capacity = quote.capacity;
+    ticketPrice = quote.ticketPrice;
+    if (state.ticketRatio >= 2.2) popularityDelta = -0.3;
+    else if (state.ticketRatio >= 1.8) popularityDelta = -0.15;
+    else if (state.ticketRatio <= 0.75) popularityDelta = 0.05;
+  } else {
+    awayShareM = awayMatchShareM(club, args.kind, args.opponentTier, args.derby);
+  }
+  const resultPrizeM = matchResultPrizeM(
+    club, args.outcome, args.kind, args.opponentTier, args.derby,
+  );
+  let sponsorM = 0;
+  if (args.kind !== "friendly" && state.sponsor) {
+    state.sponsorMatches += 1;
+    if (state.sponsorMatches >= 5) {
+      state.sponsorMatches = 0;
+      const due = roundMoney(state.sponsor.annualM / 8);
+      sponsorM = roundMoney(Math.max(0, Math.min(
+        due,
+        state.sponsor.annualM - state.sponsorPaidThisSeasonM,
+      )));
+      state.sponsorPaidThisSeasonM = roundMoney(
+        state.sponsorPaidThisSeasonM + sponsorM,
+      );
+    }
+  }
+  const totalM = roundMoney(ticketsM + awayShareM + resultPrizeM + sponsorM);
+  career.budgets[club.id] = roundMoney(budgetOf(career, club) + totalM);
+  state.seasonIncome.ticketsM = roundMoney(state.seasonIncome.ticketsM + ticketsM);
+  state.seasonIncome.awayShareM = roundMoney(state.seasonIncome.awayShareM + awayShareM);
+  state.seasonIncome.resultPrizeM = roundMoney(state.seasonIncome.resultPrizeM + resultPrizeM);
+  state.seasonIncome.sponsorM = roundMoney(state.seasonIncome.sponsorM + sponsorM);
+  return {
+    ticketsM, awayShareM, resultPrizeM, sponsorM, totalM,
+    attendance, capacity, ticketPrice, popularityDelta,
+  };
+}
+
+/** Book a trophy prize into the budget/ledger; returns the amount. */
+export function applyTrophyPrize(
+  career: CareerState,
+  club: Club,
+  kind: ClubCompetitionKind | "league",
+): number {
+  const amountM = trophyPrizeM(club, kind);
+  if (amountM <= 0) return 0;
+  const state = ensureClubEconomy(career, club);
+  career.budgets[club.id] = roundMoney(budgetOf(career, club) + amountM);
+  state.seasonIncome.trophyPrizeM = roundMoney(
+    state.seasonIncome.trophyPrizeM + amountM,
+  );
+  return amountM;
+}
+
+/**
+ * Sign (or extend in its final season) a sponsor deal. The signing
+ * bonus lands immediately; the annual value then arrives in
+ * installments during official matches.
+ */
+export function signSponsor(
+  career: CareerState,
+  club: Club,
+  offer: SponsorOffer,
+): { ok: boolean; message: string; signingBonusM: number } {
+  if (offer.lockedReason) {
+    return { ok: false, message: offer.lockedReason, signingBonusM: 0 };
+  }
+  const state = ensureClubEconomy(career, club);
+  const current = state.sponsor;
+  if (current && current.seasonsLeft > 1) {
+    return {
+      ok: false,
+      message: `عندك عقد ${current.nameAr} لسه باقي له ${current.seasonsLeft} مواسم. التجديد أو التغيير في آخر موسم.`,
+      signingBonusM: 0,
+    };
+  }
+  const extending = Boolean(current);
+  const signingBonusM = extending
+    ? roundMoney(offer.annualM * 0.1)
+    : offer.signingBonusM;
+  state.sponsor = {
+    id: offer.id,
+    nameAr: offer.nameAr,
+    annualM: offer.annualM,
+    seasonsLeft: (current?.seasonsLeft ?? 0) + offer.years,
+    signedYear: career.seasonYear,
+  };
+  career.budgets[club.id] = roundMoney(budgetOf(career, club) + signingBonusM);
+  state.seasonIncome.sponsorM = roundMoney(
+    state.seasonIncome.sponsorM + signingBonusM,
+  );
+  return {
+    ok: true,
+    signingBonusM,
+    message: extending
+      ? `جددت عقد الإعلانات مع ${offer.nameAr} لـ${offer.years} مواسم إضافية، ومكافأة التجديد ${fmtMoney(signingBonusM, club)} دخلت الميزانية.`
+      : `وقعت عقد إعلانات مع ${offer.nameAr} لـ${offer.years} ${offer.years === 1 ? "موسم" : "مواسم"}، ومكافأة التوقيع ${fmtMoney(signingBonusM, club)} دخلت الميزانية.`,
+  };
 }
 
 // ------------------------------------------------------------------ calendar
@@ -1730,6 +2118,9 @@ export interface CareerState {
   contract: Contract | null;
   facilities: Record<string, Facilities>;
   budgets: Record<string, number>;
+  /** Stadium ticket price, sponsor deal and season income per club.
+   *  Optional so old saves load with fair-price/no-sponsor defaults. */
+  clubEconomy?: Record<string, ClubEconomyState>;
   /** playerKey (`${origClubId}|${name}`) -> current owner clubId. */
   ownerOf: Record<string, string>;
   /** playerKey -> rating growth points earned through training. */
@@ -1883,6 +2274,7 @@ export function defaultCareer(): CareerState {
     contract: null,
     facilities: {},
     budgets: {},
+    clubEconomy: {},
     ownerOf: {},
     growth: {},
     playerUpgrades: {},
@@ -2252,6 +2644,18 @@ export function advanceSeasonYear(
   career.trainingDaysLeft = TRAINING_DAYS_PER_MATCH;
   career.trainingBoost = 0;
   processWorldTransition(career, oldYear, newYear, myClubId);
+  // Sponsor years tick down and the income ledger resets only after the
+  // budget refresh above has read last season's club revenue.
+  for (const state of Object.values(career.clubEconomy ?? {})) {
+    if (state.sponsor) {
+      state.sponsor.seasonsLeft -= 1;
+      if (state.sponsor.seasonsLeft <= 0) state.sponsor = null;
+    }
+    state.seasonYear = newYear;
+    state.sponsorMatches = 0;
+    state.sponsorPaidThisSeasonM = 0;
+    state.seasonIncome = defaultClubEconomy(newYear).seasonIncome;
+  }
 }
 
 function processWorldTransition(
@@ -2591,15 +2995,22 @@ function processWorldTransition(
       const kitty = startBudget * 0.22
         * (0.7 + metRatio * 0.6 + positionBonus) * personalityFactor
         * hoardFactor;
-      const operatingLevy = Math.max(0, currentBudget - startBudget * 1.2) * 0.12;
-      const injection = Math.round((wages + kitty) * 10) / 10;
+      const operatingLevy = Math.max(0, currentBudget - startBudget * 1.2) * 0.2;
+      // Match/ticket/sponsor/prize revenue now funds most of the wage
+      // bill itself, so the board no longer pays wages in full on top
+      // of that income (that double-count ballooned unspent budgets).
+      const revenue = Object.values(
+        clubEconomyOf(career, myClub).seasonIncome,
+      ).reduce((a, b) => a + b, 0);
+      const revenueOffset = Math.min(wages, revenue * 0.75);
+      const injection = Math.round((wages - revenueOffset + kitty) * 10) / 10;
       career.budgets[myClubId] = round2(Math.max(0,
         currentBudget + injection - wages - operatingLevy,
       ));
       const board = ensureBoard(career, myClub);
       board.mood = Math.max(-60, Math.min(70,
         board.mood * 0.5 + (sameClub ? (metRatio - 0.5) * 40 : 5)));
-      board.lastBudgetNote = `الإدارة ضخت ${fmtMoney(injection, myClub)} للموسم الجديد واتخصمت رواتب اللاعبين ${fmtMoney(wages, myClub)}.`;
+      board.lastBudgetNote = `الإدارة ضخت ${fmtMoney(injection, myClub)} للموسم الجديد واتخصمت رواتب اللاعبين ${fmtMoney(wages, myClub)}، بعد ما دخل النادي من المباريات والتذاكر والإعلانات غطى ${fmtMoney(revenueOffset, myClub)} من الرواتب.`;
       addNotification(career, "board", `ميزانية الموسم الجديد في ${myClub.nameAr}`,
         `${board.lastBudgetNote} ميزانيتك دلوقتي ${fmtMoney(career.budgets[myClubId] as number, myClub)}.`, null);
       const promise = makeBoardPromise(career, myClub);
