@@ -50,7 +50,7 @@ import {
   objectiveMet, playerAcceptsMove, playerDemand, playerUpgradeCost,
   PLAYER_MAX_RATING, pruneCareerData, pushLog,
   qualificationsFor, serializeCareer,
-  recordTransfer, renewalBlockReason, requiredLicense,
+  recordTransfer, renewalBlockReason, requiredLicense, roundMoney,
   releaseClauseCoins, requiredPopularity, roundDate, salaryCap,
   seasonCalendar, seasonLabel,
   sellerResponse, setPlayerContract, simulateBracketTie, staffCost, wageBillM,
@@ -11663,7 +11663,7 @@ function PlayerTermsModal(props: {
     : props.mode === "precontract"
       ? props.seasonYear + duration
       : props.seasonYear + duration - 1;
-  const signingBonus = Math.round(wageM * duration * 0.1 * 100) / 100;
+  const signingBonus = roundMoney(wageM * duration * 0.1);
 
   function submit() {
     const result = props.onSubmit({ wageM, duration, role });
@@ -11718,8 +11718,8 @@ function PlayerTermsModal(props: {
             <div className="mt-3 grid grid-cols-4 gap-2">
               {[-0.1, -0.05, 0.05, 0.1].map((delta) => (
                 <button key={delta} type="button"
-                  onClick={() => setWageM(Math.max(0.01,
-                    Math.round(wageM * (1 + delta) * 100) / 100))}
+                  onClick={() => setWageM(Math.max(0.001,
+                    roundMoney(wageM * (1 + delta))))}
                   aria-label={`${delta > 0 ? "رفع" : "تقليل"} الراتب ${Math.abs(delta * 100)}%`}
                   className="rounded-xl border border-[var(--border)] bg-[var(--bg)] py-2 font-bold">
                   {delta > 0 ? "+" : ""}{delta * 100}%
@@ -11728,11 +11728,11 @@ function PlayerTermsModal(props: {
             </div>
             <input
               type="range"
-              min={Math.max(0.01, demand.wageM * 0.5)}
+              min={Math.max(0.001, demand.wageM * 0.5)}
               max={demand.wageM * 1.8}
-              step={Math.max(0.01, demand.wageM * 0.02)}
+              step={Math.max(0.001, demand.wageM * 0.02)}
               value={wageM}
-              onChange={(e) => setWageM(Math.round(Number(e.target.value) * 100) / 100)}
+              onChange={(e) => setWageM(roundMoney(Number(e.target.value)))}
               aria-label="الراتب المعروض في الموسم"
               className="mt-3 w-full accent-[var(--accent)]"
             />
@@ -11826,7 +11826,7 @@ function ContractsTab(props: {
         counterWageM: verdict.verdict === "counter" ? verdict.counterWageM : undefined,
       };
     }
-    const bonus = Math.round(terms.wageM * terms.duration * 0.1 * 100) / 100;
+    const bonus = roundMoney(terms.wageM * terms.duration * 0.1);
     if (budgetOf(career, club) < bonus) {
       return {
         accepted: false,
@@ -11853,7 +11853,7 @@ function ContractsTab(props: {
     if (!key) return;
     const seasonsLeft = Math.max(0,
       (player.contractExpiresYear ?? career.seasonYear) - career.seasonYear);
-    const compensation = Math.round((player.wageM ?? 0) * seasonsLeft * 0.3 * 100) / 100;
+    const compensation = roundMoney((player.wageM ?? 0) * seasonsLeft * 0.3);
     props.updateCareer((d) => {
       if (compensation > 0) d.budgets[club.id] = budgetOf(d, club) - compensation;
       movePlayer(d, {
@@ -12013,10 +12013,26 @@ function MarketTab(props: {
   const [preNeg, setPreNeg] = useState<{
     key: string; player: Player; seller: Club;
   } | null>(null);
-  const freeAgents = useMemo(
-    () => freeAgentPlayers(career).slice(0, 20), [career],
-  );
   const budget = budgetOf(career, club);
+  const freeAgents = useMemo(() => {
+    // Suitable free agents first: the old best-first list showed a
+    // fourth-division manager only stars who would refuse him.
+    const score = (row: ReturnType<typeof freeAgentPlayers>[number]) => {
+      const demand = playerDemand(row.player, club, {
+        currentWageM: row.player.wageM,
+      });
+      const bonus = demand.wageM * 3 * 0.1;
+      const suitable = buyerTargetsPlayer(club, row.player, row.origClub)
+        && playerAcceptsMove(row.player, row.origClub, club).accept;
+      return (suitable ? 0 : 1000)
+        + (bonus <= budget ? 0 : 500)
+        + Math.abs(row.player.rating - (club.tier + 2)) * 10
+        - row.player.rating * 0.01;
+    };
+    return freeAgentPlayers(career)
+      .sort((a, b) => score(a) - score(b))
+      .slice(0, 20);
+  }, [career, club, budget]);
   const pendingOffers = career.offersIn.filter((o) => o.status === "pending");
   const windowOpen = props.window !== null;
 
@@ -12033,8 +12049,34 @@ function MarketTab(props: {
         rows.push({ player, seller, key, valueM: marketValue(player, seller) });
       }
     }
-    return rows.sort((a, b) => b.player.rating - a.player.rating).slice(0, 60);
-  }, [props.eff, club.id, leagueFilter, posFilter, search]);
+    if (search) {
+      return rows.sort((a, b) => b.player.rating - a.player.rating).slice(0, 60);
+    }
+    // Realistic targets first. Sorting the whole world by rating meant
+    // every non-elite manager opened the market to 60 unaffordable stars
+    // who would refuse the move, so buying looked broken in lower
+    // divisions. Rank by suitability, affordability, then closeness to
+    // a useful upgrade on the club's level.
+    const score = (row: typeof rows[number]) => {
+      const feeMineM = ((row.valueM * 1.15)
+        / currencyOf(row.seller).fromEuroM) * currencyOf(club).fromEuroM;
+      const demand = playerDemand(row.player, club, {
+        currentWageM: row.player.wageM,
+      });
+      const total = feeMineM + demand.wageM * 3 * 0.1;
+      const suitable = buyerTargetsPlayer(club, row.player, row.seller)
+        && playerAcceptsMove(row.player, row.seller, club).accept;
+      return (suitable ? 0 : 1000)
+        + (total <= budget ? 0 : 500)
+        + Math.abs(row.player.rating - (club.tier + 2)) * 10
+        - row.player.rating * 0.01;
+    };
+    return rows
+      .map((row) => ({ row, score: score(row) }))
+      .sort((a, b) => a.score - b.score)
+      .slice(0, 60)
+      .map(({ row }) => row);
+  }, [props.eff, club, leagueFilter, posFilter, search, budget, career.seasonYear]);
 
   function completePurchase(
     n: Negotiation, priceSellerM: number, terms: PlayerTerms,
@@ -12049,7 +12091,7 @@ function MarketTab(props: {
       * (career.storeBoosts?.scoutDeal ? 0.95 : 1);
     const priceMineM = (priceSellerM / currencyOf(n.seller).fromEuroM)
       * currencyOf(club).fromEuroM * scoutDiscount;
-    const signingBonus = Math.round(terms.wageM * terms.duration * 0.1 * 100) / 100;
+    const signingBonus = roundMoney(terms.wageM * terms.duration * 0.1);
     if (budget < priceMineM + signingBonus) {
       const message = `ميزانيتك ${fmtMoney(budget, club)} مش كفاية للصفقة ${fmtMoney(priceMineM, club)} + مكافأة توقيع ${fmtMoney(signingBonus, club)}.`;
       props.showNotice(message);
@@ -12065,7 +12107,7 @@ function MarketTab(props: {
       movePlayer(d, {
         key: n.playerKey, playerName: n.player.name,
         fromClubId: n.seller.id, toClubId: club.id,
-        feeM: Math.round(priceMineM * 100) / 100, kind: "transfer", terms,
+        feeM: roundMoney(priceMineM), kind: "transfer", terms,
       });
       pushLog(d, `✍️ ضميت ${n.player.name} من ${n.seller.nameAr} مقابل ${fmtMoney(priceMineM, club)} بعقد ${terms.duration} مواسم وراتب ${fmtMoney(terms.wageM, club)} في الموسم.`);
       addNotification(d, "offer", `صفقة جديدة: ${n.player.name}`,
@@ -12105,7 +12147,7 @@ function MarketTab(props: {
         counterWageM: verdict.verdict === "counter" ? verdict.counterWageM : undefined,
       };
     }
-    const signingBonus = Math.round(terms.wageM * terms.duration * 0.1 * 100) / 100;
+    const signingBonus = roundMoney(terms.wageM * terms.duration * 0.1);
     if (budget < signingBonus) {
       return {
         accepted: false,
@@ -12142,7 +12184,7 @@ function MarketTab(props: {
         counterWageM: verdict.verdict === "counter" ? verdict.counterWageM : undefined,
       };
     }
-    const signingBonus = Math.round(terms.wageM * terms.duration * 0.1 * 100) / 100;
+    const signingBonus = roundMoney(terms.wageM * terms.duration * 0.1);
     if (budget < signingBonus) {
       return {
         accepted: false,
@@ -12220,7 +12262,7 @@ function MarketTab(props: {
       movePlayer(d, {
         key: offer.playerKey, playerName: offer.playerName,
         fromClubId: club.id, toClubId: buyer.id,
-        feeM: Math.round(buyerPaysM * 100) / 100, kind: "transfer",
+        feeM: roundMoney(buyerPaysM), kind: "transfer",
         terms: demand ? {
           wageM: demand.wageM, role: demand.role,
           duration: Math.max(demand.minDuration, 3),
@@ -12241,13 +12283,13 @@ function MarketTab(props: {
     const player = club.players.find((p) => p.name === offer.playerName);
     const buyer = props.resolveClub(offer.buyerClubId);
     if (!player || !buyer) return;
-    const ask = Math.round(offer.amountM * 1.2 * 10) / 10;
+    const ask = roundMoney(offer.amountM * 1.2);
     const value = marketValue(player, club);
     if (ask <= value * 1.15 || Math.random() < 0.4) {
       props.showNotice(`${buyer.nameAr} وافق على طلبك ${fmtMoney(ask, club)}!`);
       acceptIncoming(offer, ask);
     } else {
-      const raised = Math.round(((offer.amountM + ask) / 2) * 10) / 10;
+      const raised = roundMoney((offer.amountM + ask) / 2);
       props.updateCareer((d) => {
         const target = d.offersIn.find((o) => o.id === offer.id);
         if (target) target.amountM = raised;
@@ -12278,7 +12320,7 @@ function MarketTab(props: {
       );
       return;
     }
-    const amountM = Math.round(marketValue(player, club) * (0.85 + Math.random() * 0.3) * 10) / 10;
+    const amountM = Math.max(0.001, roundMoney(marketValue(player, club) * (0.85 + Math.random() * 0.3)));
     props.updateCareer((d) => {
       d.offersIn.push({
         id: `${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
@@ -12419,7 +12461,7 @@ function MarketTab(props: {
                 disabled={!windowOpen}
                 onClick={() => setNeg({
                   playerKey: key, player, seller,
-                  offerM: Math.round(valueM * (finalYear ? 0.55 : 0.9) * 10) / 10,
+                  offerM: Math.max(0.001, roundMoney(valueM * (finalYear ? 0.55 : 0.9))),
                   askingM: askingPrice(player, seller, career.seasonYear),
                   rounds: 0, stage: "fee",
                   message: `ابدأ التفاوض مع ${seller.nameAr} على ${player.name}. قيمته السوقية ${fmtMoney(valueM, seller)}${finalYear ? "، وعقده بيخلص الموسم ده فالنادي ممكن يبيع أرخص بدل ما يخسره مجاناً" : ""}.`,
@@ -12632,7 +12674,7 @@ function MarketTab(props: {
                     <button key={delta} type="button"
                       onClick={() => setNeg({
                         ...neg,
-                        offerM: Math.max(0.1, Math.round(neg.offerM * (1 + delta) * 10) / 10),
+                        offerM: Math.max(0.001, roundMoney(neg.offerM * (1 + delta))),
                       })}
                       aria-label={`${delta > 0 ? "رفع" : "تقليل"} العرض ${Math.abs(delta * 100)}%`}
                       className="rounded-xl border border-[var(--border)] bg-[var(--bg)] py-2 font-bold">
@@ -12642,11 +12684,11 @@ function MarketTab(props: {
                 </div>
                 <input
                   type="range"
-                  min={Math.max(0.1, marketValue(neg.player, neg.seller) * 0.4)}
+                  min={Math.max(0.001, marketValue(neg.player, neg.seller) * 0.4)}
                   max={marketValue(neg.player, neg.seller) * 2}
-                  step={Math.max(0.1, marketValue(neg.player, neg.seller) * 0.02)}
+                  step={Math.max(0.001, marketValue(neg.player, neg.seller) * 0.02)}
                   value={neg.offerM}
-                  onChange={(e) => setNeg({ ...neg, offerM: Math.round(Number(e.target.value) * 10) / 10 })}
+                  onChange={(e) => setNeg({ ...neg, offerM: roundMoney(Number(e.target.value)) })}
                   aria-label="قيمة العرض"
                   className="mt-3 w-full accent-[var(--accent)]"
                 />

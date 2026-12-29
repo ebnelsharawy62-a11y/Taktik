@@ -163,6 +163,19 @@ export function economyOf(club: Club): LeagueEconomy {
     ?? { marketScale: 0.5, budgetK: 0.4, facilityBase: 5, incomeBase: 1, reputation: 60 };
 }
 
+/**
+ * Round an amount stored in millions without erasing small-league money:
+ * two decimals turned most fourth-division wages into exactly 0 and made
+ * every fee jump in 0.1M steps. Keep 4 decimals below 0.1M (100 currency
+ * units), 3 below 1M, and the old 2 above that.
+ */
+export function roundMoney(n: number): number {
+  const abs = Math.abs(n);
+  const places = abs < 0.1 ? 4 : abs < 1 ? 3 : 2;
+  const factor = 10 ** places;
+  return Math.round(n * factor) / factor;
+}
+
 /** Format an amount stored in millions of the club's league currency. */
 export function fmtMoney(millions: number, club: Club): string {
   const cur = currencyOf(club);
@@ -170,7 +183,10 @@ export function fmtMoney(millions: number, club: Club): string {
   const sign = millions < 0 ? "-" : "";
   if (abs >= 1000) return `${sign}${(abs / 1000).toFixed(2)} مليار ${cur.code}`;
   if (abs >= 10) return `${sign}${Math.round(abs)} مليون ${cur.code}`;
-  return `${sign}${abs.toFixed(1)} مليون ${cur.code}`;
+  if (abs >= 1) return `${sign}${abs.toFixed(1)} مليون ${cur.code}`;
+  if (abs >= 0.1) return `${sign}${abs.toFixed(2)} مليون ${cur.code}`;
+  if (abs > 0) return `${sign}${Math.max(1, Math.round(abs * 1000))} ألف ${cur.code}`;
+  return `0 ${cur.code}`;
 }
 
 /** Market value in €M from rating, age and position (game valuation). */
@@ -3029,7 +3045,7 @@ export function hash01(text: string): number {
   return (h >>> 0) / 4294967296;
 }
 
-const round2 = (n: number) => Math.round(n * 100) / 100;
+const round2 = roundMoney;
 
 /**
  * A player's age in the snapshot season. 82% of the world's players
@@ -3104,7 +3120,10 @@ export function contractOf(
   const stored = career.playerContracts?.[key];
   if (Array.isArray(stored) && stored[0] === club.id) {
     return {
-      clubId: stored[0], expiresYear: stored[1], wageM: stored[2],
+      clubId: stored[0], expiresYear: stored[1],
+      // Old saves could store a wage rounded to exactly 0 in small
+      // leagues; re-anchor those to today's market wage on load.
+      wageM: stored[2] > 0 ? stored[2] : baseWageM(basePlayer, club),
       role: stored[3], signedYear: stored[4],
     };
   }
@@ -3835,7 +3854,7 @@ export function sellerResponse(
     return { verdict: "accept", counterM: offerM, message: `${seller.nameAr} وافق على بيع ${playerName}!` };
   }
   if (offerM >= askingM * 0.82) {
-    const counter = Math.round(((offerM + askingM) / 2) * 10) / 10;
+    const counter = roundMoney((offerM + askingM) / 2);
     return {
       verdict: "counter", counterM: counter,
       message: `${seller.nameAr} رفض العرض لكنه مستعد للبيع مقابل ${fmtMoney(counter, seller)}.`,
@@ -3869,8 +3888,7 @@ export function askingPrice(player: Player, seller: Club, seasonYear?: number): 
   const raw = value * importance * youthPremium * contractFactor;
   // Keep small-league prices meaningful: rounding to 0.1M made
   // fourth-division players literally free (asking price 0.0).
-  return raw < 2 ? Math.max(0.01, Math.round(raw * 100) / 100)
-    : Math.round(raw * 10) / 10;
+  return Math.max(0.001, roundMoney(raw));
 }
 
 export { clubById, leagueOf, LEAGUES, ALL_CLUBS };
