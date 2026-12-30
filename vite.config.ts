@@ -27,5 +27,17 @@ export default defineConfig({
   build: {
     // بيانات الدوريات (leagues.json) كبيرة بطبيعتها، فبنرفع حد التحذير بس.
     chunkSizeWarningLimit: 12000,
+    rollupOptions: {
+      output: {
+        // Keep the 9MB league database and vendor code in their own
+        // hashed chunks: game-code updates then reuse the cached
+        // database/vendor downloads instead of refetching everything.
+        manualChunks(id) {
+          if (id.includes("leagues.json")) return "leagues-data";
+          if (id.includes("node_modules")) return "vendor";
+          return undefined;
+        },
+      },
+    },
   },
 });

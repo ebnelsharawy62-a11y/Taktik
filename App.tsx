@@ -178,7 +178,12 @@ export function App() {
   const [competitionId, setCompetitionId] = useState("league");
   const [venue, setVenue] = useState<"home" | "away">("home");
   const [pickerSlot, setPickerSlot] = useState<string | null>(null);
-  const [season, setSeason] = useState<SeasonState | null>(null);
+  const [season, setSeasonState] = useState<SeasonState | null>(null);
+  const seasonRef = useRef<SeasonState | null>(null);
+  const setSeason = (next: SeasonState | null) => {
+    seasonRef.current = next;
+    setSeasonState(next);
+  };
   const [career, setCareer] = useState<CareerState>(() => defaultCareer());
   const careerRef = useRef(career);
   careerRef.current = career;
@@ -207,12 +212,16 @@ export function App() {
     formationId: string; tactics: Tactics; starters: string[];
   } | null>(null);
   const lastHistoryIdRef = useRef<number | null>(null);
+  const matchRecordTokenRef = useRef(0);
+  const replayingRef = useRef(false);
   const restoredRef = useRef(false);
   // Debounced save queue: a long career's JSON is ~1.5MB, so coalesce
   // bursts of updates into one trailing write instead of sending the
   // whole save on every tap (a big part of the renewal lag).
-  const pendingCareerSaveRef = useRef<string | null>(null);
-  const pendingSeasonSaveRef = useRef<string | null>(null);
+  // Keep objects until the trailing flush: serializing a multi-MB
+  // advanced career on every tap was a visible source of lag.
+  const pendingCareerSaveRef = useRef<CareerState | null>(null);
+  const pendingSeasonSaveRef = useRef<SeasonState | null>(null);
   const saveTimerRef = useRef<number | null>(null);
   // Guests (not signed in with Google) play
   // session-only: their taps must never write into anyone's save.
@@ -249,16 +258,35 @@ export function App() {
       canSaveRef.current ? await api.saveSetup({ setupJson }) : { ok: false },
     onError: () => {},
   });
-  const recordMutation = useMutation({
-    mutationFn: async (args: Parameters<typeof api.recordMatch>[0]) =>
-      canSaveRef.current ? await api.recordMatch(args) : { id: 0 },
-    onSuccess: (data) => { lastHistoryIdRef.current = data.id; },
+  const deleteHistoryItemMutation = useMutation({
+    mutationFn: async (id: number) => {
+      if (!canSaveRef.current || id <= 0) return { ok: true };
+      const result = await api.deleteHistoryItem({ id });
+      if (!result.ok) throw new Error("delete history failed");
+      return result;
+    },
+    retry: 2,
     onError: () => {},
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["state"] }),
   });
-  const deleteHistoryItemMutation = useMutation({
-    mutationFn: async (id: number) =>
-      canSaveRef.current ? await api.deleteHistoryItem({ id }) : { ok: false },
+  const recordMutation = useMutation({
+    mutationFn: async (args: Parameters<typeof api.recordMatch>[0] & {
+      recordToken: number;
+    }) => {
+      const { recordToken: _recordToken, ...recordArgs } = args;
+      return canSaveRef.current ? await api.recordMatch(recordArgs) : { id: 0 };
+    },
+    onSuccess: (data, variables) => {
+      if (data.id <= 0) return;
+      // The player may replay before this insert returns. In that case
+      // the cancelled result must be deleted as soon as its id arrives,
+      // not left in history or attached to the replayed match.
+      if (variables.recordToken !== matchRecordTokenRef.current) {
+        deleteHistoryItemMutation.mutate(data.id);
+      } else {
+        lastHistoryIdRef.current = data.id;
+      }
+    },
     onError: () => {},
     onSettled: () => queryClient.invalidateQueries({ queryKey: ["state"] }),
   });
@@ -302,11 +330,11 @@ export function App() {
       saveTimerRef.current = null;
     }
     if (pendingCareerSaveRef.current !== null) {
-      saveCareerMutation.mutate(pendingCareerSaveRef.current);
+      saveCareerMutation.mutate(serializeCareer(pendingCareerSaveRef.current));
       pendingCareerSaveRef.current = null;
     }
     if (pendingSeasonSaveRef.current !== null) {
-      saveSeasonMutation.mutate(pendingSeasonSaveRef.current);
+      saveSeasonMutation.mutate(JSON.stringify(pendingSeasonSaveRef.current));
       pendingSeasonSaveRef.current = null;
     }
   }
@@ -335,14 +363,14 @@ export function App() {
 
   function persistSeason(next: SeasonState) {
     setSeason(next);
-    pendingSeasonSaveRef.current = JSON.stringify(next);
+    pendingSeasonSaveRef.current = next;
     queueSave();
   }
 
   function persistCareer(next: CareerState) {
     careerRef.current = next;
     setCareer(next);
-    pendingCareerSaveRef.current = serializeCareer(next);
+    pendingCareerSaveRef.current = next;
     queueSave();
   }
 
@@ -374,7 +402,7 @@ export function App() {
     pendingSeasonSaveRef.current = null;
     try {
       if (pendingSeason !== null) {
-        await api.saveSeason({ seasonJson: pendingSeason });
+        await api.saveSeason({ seasonJson: JSON.stringify(pendingSeason) });
       }
       await api.saveCareer({
         careerJson: serializeCareer(careerRef.current),
@@ -457,10 +485,12 @@ export function App() {
   function applyCupInjuries(
     match: MatchState, myClubId: string, oppClubId: string,
   ): NewUnavailable[] {
-    if (!season || season.myClubId !== myClubId || seasonFinished(season)) return [];
+    const currentSeason = seasonRef.current;
+    if (!currentSeason || currentSeason.myClubId !== myClubId
+      || seasonFinished(currentSeason)) return [];
     const injured = match.events.filter((e) => e.type === "injury" && e.player);
     if (injured.length === 0) return [];
-    const next: SeasonState = JSON.parse(JSON.stringify(season)) as SeasonState;
+    const next: SeasonState = JSON.parse(JSON.stringify(currentSeason)) as SeasonState;
     const out: NewUnavailable[] = [];
     for (const ev of injured) {
       const clubId = ev.side === match.userSide ? myClubId : oppClubId;
@@ -1125,12 +1155,18 @@ export function App() {
     if (!myClub || !opp) return;
     unlockAudio();
     persistSetup();
+    const currentSeason = seasonRef.current;
     // Snapshot for the 5-coin replay button (draw/loss rollback).
+    // seasonRef (not the render closure) is essential on a replay:
+    // persistSeason has just restored the pre-match season in the same
+    // tick, while `season` still points at the cancelled result. Using
+    // the closure made the second replay restore the first result.
     preMatchRef.current = {
       career: structuredClone(careerRef.current),
-      season: season ? structuredClone(season) : null,
+      season: currentSeason ? structuredClone(currentSeason) : null,
       overrides,
     };
+    matchRecordTokenRef.current += 1;
     matchSetupRef.current = {
       formationId, tactics: { ...tactics },
       starters: Object.values(myLineup).filter(Boolean),
@@ -1144,8 +1180,8 @@ export function App() {
         : ["433", "442", "4231", "352", "343"][Math.floor(Math.random() * 5)] as string,
     );
     // In a season, the opponent also misses suspended/injured players.
-    const oppUnavailable = overrides?.seasonMatch && season
-      ? unavailableNames(season, opp.id)
+    const oppUnavailable = overrides?.seasonMatch && currentSeason
+      ? unavailableNames(currentSeason, opp.id)
       : new Set<string>();
     const oppLineup = sanitizeLineup(
       opp, oppFormation, autoLineup(opp, oppFormation), oppUnavailable,
@@ -1172,8 +1208,8 @@ export function App() {
           }
         : baseCompetition;
     const userSide: Side = matchVenue === "home" ? "home" : "away";
-    const myUnavailable = overrides?.seasonMatch && season
-      ? unavailableNames(season, myClub.id)
+    const myUnavailable = overrides?.seasonMatch && currentSeason
+      ? unavailableNames(currentSeason, myClub.id)
       : new Set<string>();
     const myBench = benchPlayers(myClub, myLineup)
       .filter((p) => !myUnavailable.has(p.name))
@@ -1267,6 +1303,7 @@ export function App() {
       ...theirs.scorers.map((s) => `${s.name} ${s.minute}'${s.penalty ? " (جزاء)" : ""} (${opponent.nameAr})`),
     ];
     recordMutation.mutate({
+      recordToken: matchRecordTokenRef.current,
       myClubId: myClub.id,
       myClubName: myClub.nameAr,
       opponentName: opponent.nameAr,
@@ -1279,10 +1316,11 @@ export function App() {
     // update table/scorers/suspensions and save the season.
     let nextSeason: SeasonState | null = null;
     let newUnavailable: NewUnavailable[] = [];
-    if (seasonMatchRef.current && season && !seasonAppliedRef.current) {
+    const currentSeason = seasonRef.current;
+    if (seasonMatchRef.current && currentSeason && !seasonAppliedRef.current) {
       seasonAppliedRef.current = true;
-      const before = JSON.parse(JSON.stringify(season.unavailable)) as SeasonState["unavailable"];
-      nextSeason = applyRound(season, resultFromMatch(m), {
+      const before = JSON.parse(JSON.stringify(currentSeason.unavailable)) as SeasonState["unavailable"];
+      nextSeason = applyRound(currentSeason, resultFromMatch(m), {
         resolve: resolveClub,
         medicalLevel: facilitiesOf(careerRef.current, myClub).medical,
       });
@@ -1348,25 +1386,41 @@ export function App() {
    */
   function replayMatch() {
     const snapshot = preMatchRef.current;
-    if (!snapshot) return;
-    if (careerRef.current.coins < 5) {
-      showNotice(`إعادة المباراة محتاجة 5 كوين، معاك ${careerRef.current.coins} بس.`);
+    const finished = matchRef.current;
+    if (!snapshot || !finished || finished.phase !== "full" || replayingRef.current) return;
+    const mine = finished.userSide === "home" ? finished.home : finished.away;
+    const theirs = finished.userSide === "home" ? finished.away : finished.home;
+    const userWon = finished.shootout
+      ? finished.shootout.winner === finished.userSide
+      : mine.goals > theirs.goals;
+    if (userWon) return;
+    // Charge against the pre-match balance: the draw coin (and any
+    // daily-task coins) from the cancelled match are rolled back too,
+    // so checking the post-match balance could drive coins negative.
+    if (snapshot.career.coins < 5) {
+      showNotice(`إعادة المباراة محتاجة 5 كوين قبل المباراة، كان معاك ${snapshot.career.coins} بس.`);
       return;
     }
-    const restored = structuredClone(snapshot.career);
-    restored.coins -= 5;
-    pushLog(restored, "دفعت 5 كوين وأعدت المباراة بعد التعادل/الخسارة، والنتيجة القديمة اتلغت.");
-    persistCareer(restored);
-    if (snapshot.season) persistSeason(structuredClone(snapshot.season));
-    if (lastHistoryIdRef.current !== null) {
-      deleteHistoryItemMutation.mutate(lastHistoryIdRef.current);
-      lastHistoryIdRef.current = null;
+    if (!myClub || !(snapshot.overrides?.opponentClub ?? opponent)) return;
+    replayingRef.current = true;
+    try {
+      const restored = structuredClone(snapshot.career);
+      restored.coins -= 5;
+      pushLog(restored, "دفعت 5 كوين وأعدت المباراة بعد التعادل/الخسارة، والنتيجة القديمة اتلغت.");
+      persistCareer(restored);
+      if (snapshot.season) persistSeason(structuredClone(snapshot.season));
+      if (lastHistoryIdRef.current !== null) {
+        deleteHistoryItemMutation.mutate(lastHistoryIdRef.current);
+        lastHistoryIdRef.current = null;
+      }
+      setCelebration(null);
+      setBallonSplash(null);
+      clearSplashes();
+      showNotice("🔁 إعادة المباراة بـ5 كوين.. النتيجة القديمة اتلغت، العبها من الأول يا كابتن!");
+      startMatch(snapshot.overrides);
+    } finally {
+      replayingRef.current = false;
     }
-    setCelebration(null);
-    setBallonSplash(null);
-    clearSplashes();
-    showNotice("🔁 إعادة المباراة بـ5 كوين.. النتيجة القديمة اتلغت، العبها من الأول يا كابتن!");
-    startMatch(snapshot.overrides);
   }
 
   // ------------------------------------------------------------ season mode
@@ -1587,6 +1641,7 @@ export function App() {
     const mine = m.userSide === "home" ? m.home : m.away;
     const theirs = m.userSide === "home" ? m.away : m.home;
     recordMutation.mutate({
+      recordToken: matchRecordTokenRef.current,
       myClubId: club.id, myClubName: club.nameAr, opponentName: opp.nameAr,
       competition: competition.nameAr,
       myGoals: mine.goals, opponentGoals: theirs.goals,
@@ -12237,6 +12292,7 @@ function MarketTab(props: {
   const [leagueFilter, setLeagueFilter] = useState<string>("all");
   const [posFilter, setPosFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
+  const [visibleMarket, setVisibleMarket] = useState(30);
   const [neg, setNeg] = useState<Negotiation | null>(null);
   const [freeNeg, setFreeNeg] = useState<{
     key: string; player: Player; origClub: Club;
@@ -12267,47 +12323,57 @@ function MarketTab(props: {
   const pendingOffers = career.offersIn.filter((o) => o.status === "pending");
   const windowOpen = props.window !== null;
 
-  const marketPlayers = useMemo(() => {
-    const rows: { player: Player; seller: Club; key: string; valueM: number }[] = [];
+  // Precompute the expensive per-player work once per world/club.
+  // The old memo rescanned and rescored all ~23k players (including
+  // playerDemand + acceptance checks and lowercasing the search text
+  // for every player) on every keystroke, which lagged on phones.
+  const marketIndex = useMemo(() => {
+    const rows: {
+      player: Player; seller: Club; key: string; valueM: number;
+      searchName: string; totalMineM: number; suitable: boolean;
+      baseScore: number;
+    }[] = [];
     for (const seller of props.eff.byId.values()) {
       if (seller.id === club.id) continue;
-      if (leagueFilter !== "all" && seller.leagueId !== leagueFilter) continue;
       for (const player of seller.players) {
-        if (posFilter !== "all" && player.pos !== posFilter) continue;
-        if (search && !player.name.toLowerCase().includes(search.toLowerCase())) continue;
         const key = props.eff.keyOf.get(`${seller.id}|${player.name}`);
         if (!key) continue;
-        rows.push({ player, seller, key, valueM: marketValue(player, seller) });
+        const valueM = marketValue(player, seller);
+        const feeMineM = ((valueM * 1.15)
+          / currencyOf(seller).fromEuroM) * currencyOf(club).fromEuroM;
+        const demand = playerDemand(player, club, {
+          currentWageM: player.wageM,
+        });
+        rows.push({
+          player, seller, key, valueM,
+          searchName: player.name.toLowerCase(),
+          totalMineM: feeMineM + demand.wageM * 3 * 0.1,
+          suitable: buyerTargetsPlayer(club, player, seller)
+            && playerAcceptsMove(player, seller, club).accept,
+          baseScore: Math.abs(player.rating - (club.tier + 2)) * 10
+            - player.rating * 0.01,
+        });
       }
     }
-    if (search) {
+    return rows;
+  }, [props.eff, club]);
+
+  const marketPlayers = useMemo(() => {
+    const needle = search.trim().toLowerCase();
+    const rows = marketIndex.filter((row) =>
+      (leagueFilter === "all" || row.seller.leagueId === leagueFilter)
+      && (posFilter === "all" || row.player.pos === posFilter)
+      && (!needle || row.searchName.includes(needle)));
+    if (needle) {
       return rows.sort((a, b) => b.player.rating - a.player.rating).slice(0, 60);
     }
-    // Realistic targets first. Sorting the whole world by rating meant
-    // every non-elite manager opened the market to 60 unaffordable stars
-    // who would refuse the move, so buying looked broken in lower
-    // divisions. Rank by suitability, affordability, then closeness to
-    // a useful upgrade on the club's level.
-    const score = (row: typeof rows[number]) => {
-      const feeMineM = ((row.valueM * 1.15)
-        / currencyOf(row.seller).fromEuroM) * currencyOf(club).fromEuroM;
-      const demand = playerDemand(row.player, club, {
-        currentWageM: row.player.wageM,
-      });
-      const total = feeMineM + demand.wageM * 3 * 0.1;
-      const suitable = buyerTargetsPlayer(club, row.player, row.seller)
-        && playerAcceptsMove(row.player, row.seller, club).accept;
-      return (suitable ? 0 : 1000)
-        + (total <= budget ? 0 : 500)
-        + Math.abs(row.player.rating - (club.tier + 2)) * 10
-        - row.player.rating * 0.01;
-    };
     return rows
-      .map((row) => ({ row, score: score(row) }))
-      .sort((a, b) => a.score - b.score)
-      .slice(0, 60)
-      .map(({ row }) => row);
-  }, [props.eff, club, leagueFilter, posFilter, search, budget, career.seasonYear]);
+      .sort((a, b) =>
+        Number(b.suitable) - Number(a.suitable)
+        || Number(b.totalMineM <= budget) - Number(a.totalMineM <= budget)
+        || a.baseScore - b.baseScore)
+      .slice(0, 60);
+  }, [marketIndex, leagueFilter, posFilter, search, budget]);
 
   function completePurchase(
     n: Negotiation, priceSellerM: number, terms: PlayerTerms,
@@ -12628,7 +12694,7 @@ function MarketTab(props: {
         {[["all", "كل الدوريات"] as const,
           ...LEAGUES.map((l) => [l.id, l.nameAr.replace("الدوري ", "")] as const),
         ].map(([id, label]) => (
-          <button key={id} type="button" onClick={() => setLeagueFilter(id)}
+          <button key={id} type="button" onClick={() => { setLeagueFilter(id); setVisibleMarket(30); }}
             aria-pressed={leagueFilter === id}
             className={`rounded-full px-3 py-1.5 text-sm font-bold ${
               leagueFilter === id
@@ -12639,7 +12705,7 @@ function MarketTab(props: {
           </button>
         ))}
         {([["all", "كل المراكز"], ["GK", "حارس"], ["DF", "دفاع"], ["MF", "وسط"], ["FW", "هجوم"]] as const).map(([id, label]) => (
-          <button key={id} type="button" onClick={() => setPosFilter(id)}
+          <button key={id} type="button" onClick={() => { setPosFilter(id); setVisibleMarket(30); }}
             aria-pressed={posFilter === id}
             className={`rounded-full px-3 py-1.5 text-sm font-bold ${
               posFilter === id
@@ -12652,7 +12718,7 @@ function MarketTab(props: {
       </div>
       <input
         value={search}
-        onChange={(e) => setSearch(e.target.value)}
+        onChange={(e) => { setSearch(e.target.value); setVisibleMarket(30); }}
         placeholder="ابحث باسم اللاعب…"
         aria-label="بحث في سوق الانتقالات باسم اللاعب"
         className="mt-3 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5"
@@ -12664,7 +12730,7 @@ function MarketTab(props: {
         مسبقاً وينضم مجاناً الموسم الجاي.
       </p>
       <div className="mt-3 space-y-1.5">
-        {marketPlayers.map(({ player, seller, key, valueM }) => {
+        {marketPlayers.slice(0, visibleMarket).map(({ player, seller, key, valueM }) => {
           const finalYear = (player.contractExpiresYear ?? 9999) <= career.seasonYear;
           const pending = (career.pendingFreeTransfers ?? [])
             .some((x) => x.playerKey === key);
@@ -12721,6 +12787,12 @@ function MarketTab(props: {
           <p className="rounded-2xl border border-dashed border-[var(--border)] p-5 text-center text-[var(--dim)]">
             مفيش لاعبين مطابقين للبحث.
           </p>
+        )}
+        {visibleMarket < marketPlayers.length && (
+          <button type="button" onClick={() => setVisibleMarket((n) => n + 30)}
+            className="w-full rounded-xl border border-[var(--gold)] py-2.5 font-bold text-[var(--gold)]">
+            اعرض لاعبين أكتر ({marketPlayers.length - visibleMarket} باقيين)
+          </button>
         )}
       </div>
 
@@ -12966,6 +13038,7 @@ function NotificationsScreen(props: {
   onOpenSeason: () => void;
 }) {
   const [filter, setFilter] = useState<NotificationKind | "all">("all");
+  const [visibleCount, setVisibleCount] = useState(25);
   const all = props.career.notifications;
   const unread = all.filter((n) => !n.read).length;
   const shown = filter === "all" ? all : all.filter((n) => n.kind === filter);
@@ -13000,7 +13073,7 @@ function NotificationsScreen(props: {
       <div className="mt-3 flex flex-wrap gap-1.5" role="tablist" aria-label="تصفية الإشعارات">
         {filters.map((f) => (
           <button key={f.id} type="button" role="tab" aria-selected={filter === f.id}
-            onClick={() => setFilter(f.id)}
+            onClick={() => { setFilter(f.id); setVisibleCount(25); }}
             className={`rounded-full px-3 py-1.5 text-sm font-bold ${
               filter === f.id
                 ? "bg-[var(--accent)] text-[var(--on-accent)]"
@@ -13031,7 +13104,7 @@ function NotificationsScreen(props: {
         </p>
       ) : (
         <ol className="mt-4 space-y-2">
-          {shown.map((n) => (
+          {shown.slice(0, visibleCount).map((n) => (
             <li key={n.id}
               className={`rounded-2xl border p-3.5 ${
                 n.read
@@ -13070,6 +13143,14 @@ function NotificationsScreen(props: {
               )}
             </li>
           ))}
+          {visibleCount < shown.length && (
+            <li>
+              <button type="button" onClick={() => setVisibleCount((n) => n + 25)}
+                className="w-full rounded-xl border border-[var(--gold)] py-2.5 font-bold text-[var(--gold)]">
+                اعرض إشعارات أقدم ({shown.length - visibleCount} باقيين)
+              </button>
+            </li>
+          )}
         </ol>
       )}
     </main>
@@ -13085,6 +13166,7 @@ function PressScreen(props: {
   onClearRead: () => void;
 }) {
   const { career } = props;
+  const [visibleCount, setVisibleCount] = useState(25);
   const conf = career.pressConference;
   const readCount = career.press.filter((a) => a.read).length;
   useEffect(() => {
@@ -13146,7 +13228,7 @@ function PressScreen(props: {
         </p>
       ) : (
         <ol className="mt-4 space-y-3">
-          {career.press.map((article) => (
+          {career.press.slice(0, visibleCount).map((article) => (
             <li key={article.id}
               className={`rounded-3xl border p-4 ${
                 article.kind === "title"
@@ -13170,6 +13252,14 @@ function PressScreen(props: {
               </p>
             </li>
           ))}
+          {visibleCount < career.press.length && (
+            <li>
+              <button type="button" onClick={() => setVisibleCount((n) => n + 25)}
+                className="w-full rounded-xl border border-[var(--gold)] py-2.5 font-bold text-[var(--gold)]">
+                اعرض أخباراً أقدم ({career.press.length - visibleCount} باقيين)
+              </button>
+            </li>
+          )}
         </ol>
       )}
     </main>

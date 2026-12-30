@@ -3994,22 +3994,32 @@ function effectiveClubsSig(career: CareerState): string {
       h2 = Math.imul(h2, 33) ^ code;
     }
   };
-  mix(`${career.seasonYear}|${career.currentRound ?? 1}|${career.contractsEpochYear ?? 2026}|`);
+  const mixNum = (value: number) => {
+    const n = Math.round(value * 1000);
+    h1 = Math.imul(h1 ^ n, 16777619);
+    h2 = Math.imul(h2, 33) ^ n;
+  };
+  mixNum(career.seasonYear);
+  mixNum(career.currentRound ?? 1);
+  mixNum(career.contractsEpochYear ?? 2026);
   for (const [k, v] of Object.entries(career.ownerOf)) { mix(k); mix(v); }
   for (const y of career.youth) { mix(y.key); mix(y.clubId); }
   for (const [k, v] of Object.entries(career.playerContracts ?? {})) {
-    mix(k); mix(`${v[0]}${v[1]}${v[2]}${v[3]}`);
+    mix(k); mix(v[0]); mixNum(v[1]); mixNum(v[2]); mix(v[3]); mixNum(v[4]);
   }
-  for (const [k, v] of Object.entries(career.growth)) mix(`${k}${v}`);
-  for (const [k, v] of Object.entries(career.playerUpgrades ?? {})) mix(`u${k}${v}`);
+  for (const [k, v] of Object.entries(career.growth)) { mix(k); mixNum(v); }
+  for (const [k, v] of Object.entries(career.playerUpgrades ?? {})) {
+    mix(k); mixNum(v);
+  }
   for (const [k, v] of Object.entries(career.formDip ?? {})) {
-    mix(`${k}${v.amount}${v.untilYear}${v.untilRound}`);
+    mix(k); mixNum(v.amount); mixNum(v.untilYear); mixNum(v.untilRound);
   }
   for (const [k, v] of Object.entries(career.fitness ?? {})) {
-    mix(`${k}${Math.round(v)}`);
+    mix(k); mixNum(Math.round(v));
   }
   for (const [k, v] of Object.entries(career.divisionMembers ?? {})) {
-    mix(k); mix(v.join(","));
+    mix(k);
+    for (const id of v) mix(id);
   }
   return `${h1 >>> 0}-${h2 >>> 0}-${Object.keys(career.ownerOf).length}-${career.youth.length}`;
 }
@@ -4069,9 +4079,19 @@ export function effectiveClubs(
 }
 
 /** Players currently without a club, best first, ready to sign for free. */
+let freeAgentCache: {
+  sig: string;
+  result: { key: string; player: Player; origClub: Club }[];
+} | null = null;
+
 export function freeAgentPlayers(career: CareerState): {
   key: string; player: Player; origClub: Club;
 }[] {
+  // Scanning all ~23k player entries on every career update while the
+  // market is open was measurable lag; the world signature covers
+  // everything that can change who is a free agent or his rating.
+  const sig = effectiveClubsSig(career);
+  if (freeAgentCache?.sig === sig) return [...freeAgentCache.result];
   const out: { key: string; player: Player; origClub: Club }[] = [];
   for (const entry of allPlayerEntries(career)) {
     if (entry.ownerId !== FREE_OWNER) continue;
@@ -4082,7 +4102,9 @@ export function freeAgentPlayers(career: CareerState): {
       player: effectivePlayer(career, entry, origClub),
     });
   }
-  return out.sort((a, b) => b.player.rating - a.player.rating);
+  out.sort((a, b) => b.player.rating - a.player.rating);
+  freeAgentCache = { sig, result: out };
+  return [...out];
 }
 
 /** Total season wage bill of an effective squad (club currency millions). */

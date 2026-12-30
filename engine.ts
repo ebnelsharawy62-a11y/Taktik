@@ -78,6 +78,12 @@ export interface TeamState {
   stats: TeamStats;
   sentOff: string[];
   booked: string[];
+  /** Cards shown to this team in the current period (drives discipline
+   *  damping so one half cannot turn into a card avalanche). */
+  periodCards?: number;
+  /** Minutes since this team's last card; teams visibly calm down
+   *  immediately after the referee reaches for a pocket. */
+  minutesSinceCard?: number;
   ratings: Record<string, number>;
   /** Minutes each player has spent on the pitch (drives fitness drain). */
   minutes: Record<string, number>;
@@ -200,7 +206,8 @@ function makeTeam(
     lineup: { ...lineup },
     bench: [...bench], subsUsed: 0, goals: 0, scorers: [],
     stats: { shots: 0, onTarget: 0, xg: 0, corners: 0, fouls: 0, yellow: 0, red: 0 },
-    sentOff: [], booked: [], ratings, minutes: {}, saves: 0, boost, injuryFactor,
+    sentOff: [], booked: [], periodCards: 0, minutesSinceCard: 999,
+    ratings, minutes: {}, saves: 0, boost, injuryFactor,
   };
 }
 
@@ -387,7 +394,10 @@ function weightedPlayer(
   team: TeamState,
   weights: Record<string, number>,
   attrScore?: (p: Player) => number,
-  opts?: { qualityExponent?: number; repeatGoalPenalty?: number },
+  opts?: {
+    qualityExponent?: number; repeatGoalPenalty?: number;
+    weightFactor?: (p: Player) => number;
+  },
 ): Player | null {
   const entries = onPitchEntries(team)
     .map(({ player, slot }) => ({
@@ -402,6 +412,7 @@ function weightedPlayer(
     const quality = attrScore ? attrScore(p) * fitnessFactor(p) : eff;
     let w = base * Math.max(0.2, Math.pow(
       Math.max(0.05, (quality - 50) / 30), opts?.qualityExponent ?? 0.7));
+    if (opts?.weightFactor) w *= Math.max(0.02, opts.weightFactor(p));
     if (opts?.repeatGoalPenalty) {
       // Defences key on a man who has already scored: repeat chances in
       // the same match spread to team-mates instead of feeding one
@@ -784,44 +795,135 @@ function resolveFreeKick(state: MatchState, side: Side, out: MatchEvent[]) {
 }
 
 // --------------------------------------------------------------------- fouls
+/**
+ * How much a team has calmed down after cards. Real teams do not keep
+ * fouling at the same rate after a booking spree: the booked men tackle
+ * carefully, the captain talks, and after a red card the whole side
+ * protects itself. Without this damping the old independent rolls could
+ * produce six yellows and two reds in one half — wrestling, not football.
+ */
+function disciplineCalm(team: TeamState): number {
+  const periodCards = team.periodCards ?? 0;
+  const periodFactor = [1, 0.9, 0.72, 0.5, 0.32, 0.2][Math.min(periodCards, 5)] as number;
+  const yellows = team.stats.yellow;
+  const matchFactor = 1 / (1 + yellows * 0.07 + yellows * yellows * 0.035);
+  const redFactor = team.stats.red === 0 ? 1 : team.stats.red === 1 ? 0.48 : 0.22;
+  const since = team.minutesSinceCard ?? 999;
+  const recentFactor = since <= 5 ? 0.62 : since <= 10 ? 0.78 : since <= 18 ? 0.9 : 1;
+  return periodFactor * matchFactor * redFactor * recentFactor;
+}
+
+/** A player's personal card risk: physical, poorly positioned or tired
+ *  men mistime tackles; experienced, well-positioned men rarely do. */
+function playerCardRisk(p: Player): number {
+  const youth = (p.age ?? 27) < 23 ? 0.06 : (p.age ?? 27) > 31 ? -0.04 : 0;
+  const tired = Math.max(0, 88 - (p.fitness ?? 100)) * 0.004;
+  return clamp(
+    1 + (p.attrs.physical - 72) * 0.008
+      + (70 - p.attrs.positioning) * 0.007
+      + (70 - p.attrs.defending) * 0.005
+      + youth + tired,
+    0.72, 1.38,
+  );
+}
+
 function maybeFoul(state: MatchState, out: MatchEvent[]) {
-  if (rnd() > 0.16 * state.competition.intensity) return;
-  const side: Side = rnd() < 0.5 ? "home" : "away";
+  // Foul volume is realistic (~10 per team), but the card rate per foul
+  // is damped below. The total also eases as cards accumulate.
+  const matchCalm = 0.72 + 0.28
+    * ((disciplineCalm(state.home) + disciplineCalm(state.away)) / 2);
+  if (rnd() > 0.215 * state.competition.intensity * matchCalm) return;
+
+  // Which team fouls is not a coin flip: the side defending more, pressing
+  // harder and playing at a higher tempo fouls more; a side already in
+  // card trouble fouls less. (The reported match had the 67%-possession
+  // team somehow committing 9 of the half's 12 fouls.)
+  const foulWeight = (side: Side): number => {
+    const team = side === "home" ? state.home : state.away;
+    const possession = side === "home" ? state.possessionHome : 100 - state.possessionHome;
+    const defendingShare = Math.sqrt(clamp((100 - possession) / 50, 0.45, 1.65));
+    const diff = team.goals - (side === "home" ? state.away : state.home).goals;
+    const lateDesperation = state.minute > 70 && diff < 0 ? 1.08 : 1;
+    return defendingShare
+      * ([0.84, 1, 1.2][team.tactics.pressing] as number)
+      * ([0.94, 1, 1.06][team.tactics.tempo] as number)
+      * (1 + team.tactics.mentality * 0.025)
+      * ([0.96, 1, 1.06][team.tactics.line] as number)
+      * Math.sqrt(disciplineCalm(team))
+      * lateDesperation;
+  };
+  const homeWeight = foulWeight("home");
+  const side: Side = rnd() < homeWeight / (homeWeight + foulWeight("away"))
+    ? "home" : "away";
   const me = side === "home" ? state.home : state.away;
   const fouler = weightedPlayer(me, {
     CDM: 30, RCDM: 22, LCDM: 22, RCM: 18, LCM: 18, CM: 16, CB: 14,
     RCB: 14, LCB: 14, RB: 12, LB: 12, RWB: 10, LWB: 10, RM: 10, LM: 10,
     CAM: 6, RW: 5, LW: 5, ST: 6,
+  }, (p) => 58 + p.attrs.defending * 0.18 + p.attrs.physical * 0.12
+    + p.attrs.positioning * 0.08 + playerCardRisk(p) * 8, {
+    // A man already on a yellow tackles carefully and is often protected
+    // by team-mates stepping in first: he is far less likely to be the
+    // next fouler, which is what makes second yellows rare.
+    weightFactor: (p) => (me.booked.includes(p.name) ? 0.5 : 1),
   });
   if (!fouler) return;
   me.stats.fouls += 1;
   const dm = displayMinute(state);
   // A strong captain keeps his team calmer: fewer cards from the same fouls.
   const captain = captainOf(me);
-  const calm = captain
-    ? 1 - clamp(setPieceScore(captain, "captain") - 75, 0, 15) * 0.008
+  const captainCalm = captain
+    ? 1 - clamp(setPieceScore(captain, "captain") - 75, 0, 15) * 0.006
     : 1;
-  const aggression = (me.tactics.pressing === 2 ? 1.35 : 1) * calm;
-  if (rnd() < 0.21 * aggression) {
-    const already = me.booked.includes(fouler.name);
+  // Referees let the game flow early; cards cluster later as legs tire
+  // and tactical fouls matter more. This alone kills most first-half
+  // card avalanches while keeping full-match totals realistic.
+  const minuteFactor = state.phase === "first"
+    ? state.minute < 15 ? 0.52 : state.minute < 30 ? 0.74 : 0.9
+    : state.phase === "second"
+      ? state.minute < 60 ? 1 : state.minute < 75 ? 1.08 : 1.16
+      : 1.12;
+  const pressingFactor = [0.92, 1, 1.12][me.tactics.pressing] as number;
+  const already = me.booked.includes(fouler.name);
+  const yellowChance = clamp(
+    0.235 * Math.sqrt(state.competition.intensity) * minuteFactor
+      * pressingFactor * playerCardRisk(fouler) * captainCalm
+      * disciplineCalm(me)
+      // Even when a booked man does foul, it takes a clearly bookable
+      // offence to send him off; referees warn first.
+      * (already ? 0.55 : 1),
+    0, 0.4,
+  );
+  if (rnd() < yellowChance) {
     me.stats.yellow += 1;
     bumpRating(me, fouler.name, -0.3);
     if (already) {
       sendOff(state, side, fouler, out, `بطاقة صفراء ثانية ثم حمراء! ${fouler.name} يغادر الملعب و${me.club.nameAr} يكمل بعشرة لاعبين.`);
     } else {
       me.booked.push(fouler.name);
+      me.periodCards = (me.periodCards ?? 0) + 1;
+      me.minutesSinceCard = 0;
       out.push(push(state, {
         minute: state.minute, displayMinute: dm, side, type: "card",
         text: `بطاقة صفراء لـ${fouler.name} بعد تدخل قوي في وسط الملعب.`,
         player: fouler.name, playerKey: fouler.playerKey,
       }));
     }
-  } else if (rnd() < 0.003) {
+  } else if (rnd() < clamp(
+    0.0046 * Math.sqrt(state.competition.intensity) * pressingFactor
+      * playerCardRisk(fouler)
+      // A second red for the same team is an exceptional event, not the
+      // next independent roll: after one dismissal everyone calms down.
+      * (me.stats.red === 0 ? 1 : me.stats.red === 1 ? 0.32 : 0.12)
+      * Math.sqrt(disciplineCalm(me)),
+    0, 0.006,
+  )) {
     sendOff(state, side, fouler, out, `بطاقة حمراء مباشرة! تدخل عنيف من ${fouler.name} والحكم لا يتردد. ${me.club.nameAr} بعشرة لاعبين.`);
   }
   // The fouled team gets a free kick in shooting range sometimes,
-  // taken by its fixed near/far taker.
-  if (rnd() < 0.18) {
+  // taken by its fixed near/far taker. The rate is scaled down with the
+  // higher foul volume so set-piece goals stay where they were.
+  if (rnd() < 0.135) {
     resolveFreeKick(state, side === "home" ? "away" : "home", out);
   }
 }
@@ -829,6 +931,8 @@ function maybeFoul(state: MatchState, out: MatchEvent[]) {
 function sendOff(state: MatchState, side: Side, player: Player, out: MatchEvent[], text: string) {
   const me = side === "home" ? state.home : state.away;
   me.stats.red += 1;
+  me.periodCards = (me.periodCards ?? 0) + 1;
+  me.minutesSinceCard = 0;
   me.sentOff.push(player.name);
   bumpRating(me, player.name, -1.4);
   for (const key of Object.keys(me.lineup)) {
@@ -1187,6 +1291,7 @@ export function stepMinute(state: MatchState): MatchEvent[] {
   const m = state.minute;
   // Everyone on the pitch clocks a minute: fitness drains with minutes.
   for (const team of [state.home, state.away]) {
+    team.minutesSinceCard = (team.minutesSinceCard ?? 999) + 1;
     for (const name of Object.values(team.lineup)) {
       if (name) team.minutes[name] = (team.minutes[name] ?? 0) + 1;
     }
@@ -1251,6 +1356,8 @@ export function stepMinute(state: MatchState): MatchEvent[] {
 
 /** Start the next period from any paused phase (2nd half / extra time). */
 export function startNextPeriod(state: MatchState): MatchEvent[] {
+  state.home.periodCards = 0;
+  state.away.periodCards = 0;
   if (state.phase === "half") {
     state.phase = "second";
     state.minute = 45;
