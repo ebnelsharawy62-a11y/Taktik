@@ -12292,7 +12292,9 @@ function MarketTab(props: {
   const [leagueFilter, setLeagueFilter] = useState<string>("all");
   const [posFilter, setPosFilter] = useState<string>("all");
   const [search, setSearch] = useState("");
+  const [ownSearch, setOwnSearch] = useState("");
   const [visibleMarket, setVisibleMarket] = useState(30);
+  const [visibleOwn, setVisibleOwn] = useState(18);
   const [neg, setNeg] = useState<Negotiation | null>(null);
   const [freeNeg, setFreeNeg] = useState<{
     key: string; player: Player; origClub: Club;
@@ -12322,6 +12324,12 @@ function MarketTab(props: {
   }, [career, club, budget]);
   const pendingOffers = career.offersIn.filter((o) => o.status === "pending");
   const windowOpen = props.window !== null;
+  const ownPlayers = useMemo(() => {
+    const needle = ownSearch.trim().toLowerCase();
+    return [...club.players]
+      .sort((a, b) => b.rating - a.rating)
+      .filter((player) => !needle || player.name.toLowerCase().includes(needle));
+  }, [club.players, ownSearch]);
 
   // Precompute the expensive per-player work once per world/club.
   // The old memo rescanned and rescored all ~23k players (including
@@ -12596,7 +12604,8 @@ function MarketTab(props: {
   }
 
   function requestOffers(player: Player) {
-    const key = props.eff.keyOf.get(`${club.id}|${player.name}`);
+    const key = player.playerKey
+      ?? props.eff.keyOf.get(`${club.id}|${player.name}`);
     if (!key) return;
     if (career.offersIn.some((o) => o.playerKey === key && o.status === "pending")) {
       props.showNotice(`فيه عرض قائم أصلاً على ${player.name}.`);
@@ -12798,14 +12807,31 @@ function MarketTab(props: {
 
       <SectionTitle>لاعبوك وقيمهم السوقية</SectionTitle>
       <p className="mb-2 text-sm text-[var(--dim)]">
-        اطلب عروضاً على أي لاعب، والعروض كمان بتوصل لوحدها أثناء فترات الانتقالات.
+        اطلب عروضاً على أي لاعب من قائمتك كلها ({club.players.length} لاعباً)،
+        والعروض كمان بتوصل لوحدها أثناء فترات الانتقالات.
+      </p>
+      <input
+        value={ownSearch}
+        onChange={(e) => { setOwnSearch(e.target.value); setVisibleOwn(18); }}
+        placeholder="ابحث في لاعبي فريقك…"
+        aria-label="بحث في لاعبي فريقك لطلب عروض بيع"
+        className="mb-2 w-full rounded-xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2.5"
+      />
+      <p className="mb-2 text-xs text-[var(--dim)]" aria-live="polite">
+        ظاهر {Math.min(visibleOwn, ownPlayers.length)} من {ownPlayers.length} لاعب
+        {ownSearch.trim() ? " مطابق للبحث" : ""}.
       </p>
       <div className="space-y-1.5">
-        {[...club.players].sort((a, b) => b.rating - a.rating).slice(0, 18).map((player) => (
-          <div key={player.name}
-            className="flex items-center gap-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
+        {ownPlayers.slice(0, visibleOwn).map((player) => {
+          const playerKey = player.playerKey
+            ?? props.eff.keyOf.get(`${club.id}|${player.name}`);
+          const hasPendingOffer = playerKey !== undefined
+            && pendingOffers.some((offer) => offer.playerKey === playerKey);
+          return (
+          <div key={playerKey ?? player.name}
+            className="flex flex-wrap items-center gap-2.5 rounded-2xl border border-[var(--border)] bg-[var(--surface)] px-3 py-2">
             <span className="font-display w-8 text-center font-extrabold text-[var(--gold)]">{player.num ?? "–"}</span>
-            <span className="min-w-0 flex-1">
+            <span className="min-w-[160px] flex-1">
               <span className="block truncate font-bold"><bdi dir="ltr">{player.name}</bdi></span>
               <span className="block text-xs text-[var(--dim)]">
                 {positionLabel(player)}{player.age ? ` · ${player.age} سنة` : ""} · ريت {player.rating}
@@ -12818,14 +12844,33 @@ function MarketTab(props: {
             <span className="text-sm font-bold text-[var(--gold)]">
               {fmtMoney(marketValue(player, club), club)}
             </span>
-            <button type="button" disabled={!windowOpen}
+            <button type="button" disabled={!windowOpen || hasPendingOffer}
               onClick={() => requestOffers(player)}
-              aria-label={`طلب عروض على ${player.name}`}
+              aria-label={hasPendingOffer
+                ? `فيه عرض قائم أصلاً على ${player.name}`
+                : !windowOpen
+                  ? `السوق مقفول، لا يمكن طلب عروض على ${player.name} دلوقتي`
+                  : `طلب عروض على ${player.name}`}
+              title={hasPendingOffer
+                ? "فيه عرض قائم على اللاعب ده، اقبله أو ارفضه من عروض وصلت للاعبيك فوق"
+                : !windowOpen ? "طلب العروض متاح في فترات الانتقالات بس" : undefined}
               className="shrink-0 rounded-lg border border-[var(--border)] bg-[var(--bg)] px-2.5 py-1.5 text-sm font-bold disabled:opacity-40">
-              اطلب عروض
+              {hasPendingOffer ? "عرض قائم" : !windowOpen ? "السوق مقفول" : "اطلب عروض"}
             </button>
           </div>
-        ))}
+          );
+        })}
+        {ownPlayers.length === 0 && (
+          <p className="rounded-2xl border border-dashed border-[var(--border)] p-5 text-center text-[var(--dim)]">
+            مفيش لاعب في فريقك مطابق للبحث.
+          </p>
+        )}
+        {visibleOwn < ownPlayers.length && (
+          <button type="button" onClick={() => setVisibleOwn((n) => n + 18)}
+            className="w-full rounded-xl border border-[var(--gold)] py-2.5 font-bold text-[var(--gold)]">
+            اعرض بقية لاعبيك ({ownPlayers.length - visibleOwn} باقيين)
+          </button>
+        )}
       </div>
 
       <SectionTitle>لاعبون أحرار (بدون نادٍ)</SectionTitle>
